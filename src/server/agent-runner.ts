@@ -34,12 +34,28 @@ export const reviewOutcomeSchema = z.object({
 
 // One Planner turn: its chat message, the next round of questions (none once it
 // drafts) and the whole current draft. `sessionId` resumes the session next turn.
+// Stricter than a stored draft: the Planner must give every recommendation and Model
+// Tier reason (the user's own tier edit may blank one later), and block only on Tickets
+// in its draft.
+const nonBlank = z.string().regex(/\S/, 'must not be blank');
+const plannerQuestionSchema = planQuestionSchema.extend({ recommended: nonBlank });
+export const plannerDraftSchema = planDraftSchema
+  .extend({ tickets: z.array(planDraftSchema.shape.tickets.element.extend({ tierReason: nonBlank })) })
+  .superRefine((draft, ctx) => {
+    const keys = new Set(draft.tickets.map((ticket) => ticket.key));
+    draft.tickets.forEach((ticket, index) => {
+      for (const key of ticket.blockedBy) {
+        if (!keys.has(key)) ctx.addIssue({ code: 'custom', path: ['tickets', index, 'blockedBy'], message: `no Ticket ${key} in the draft` });
+      }
+    });
+  });
+
 export const planOutcomeSchema = z.object({
   kind: z.literal('plan'),
   sessionId: z.string().min(1),
   message: z.string(),
-  questions: z.array(planQuestionSchema),
-  draft: planDraftSchema.nullable(),
+  questions: z.array(plannerQuestionSchema),
+  draft: plannerDraftSchema.nullable(),
   usage: usageSchema,
 });
 

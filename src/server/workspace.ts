@@ -113,12 +113,15 @@ export class RepoWorkspace {
   }
 
   // A fresh detached checkout of the latest default branch for a Planner session to read.
-  async preparePlannerCheckout(planId: number, defaultBranch: string): Promise<TicketFolders> {
-    const { worktree, scratch } = this.plannerFolders(planId);
-    await git(this.gitDir, 'fetch', '--prune', 'origin');
-    await git(this.gitDir, 'worktree', 'add', '--detach', worktree, `origin/${defaultBranch}`);
-    await mkdir(scratch, { recursive: true });
-    return { worktree, scratch };
+  // Queued with the Tickets' git work: Plans start in parallel on one bare clone too.
+  preparePlannerCheckout(planId: number, defaultBranch: string): Promise<TicketFolders> {
+    return serially(this.gitDir, async () => {
+      const { worktree, scratch } = this.plannerFolders(planId);
+      await git(this.gitDir, 'fetch', '--prune', 'origin');
+      await git(this.gitDir, 'worktree', 'add', '--detach', worktree, `origin/${defaultBranch}`);
+      await mkdir(scratch, { recursive: true });
+      return { worktree, scratch };
+    });
   }
 
   plannerFolders(planId: number): TicketFolders {
@@ -129,7 +132,7 @@ export class RepoWorkspace {
     const { worktree, scratch } = this.plannerFolders(planId);
     await rm(worktree, { recursive: true, force: true });
     await rm(scratch, { recursive: true, force: true });
-    await git(this.gitDir, 'worktree', 'prune');
+    await serially(this.gitDir, () => git(this.gitDir, 'worktree', 'prune'));
   }
 
   // Deletes the clone along with every worktree and scratch folder.

@@ -6,7 +6,6 @@ import { existsSync } from 'node:fs';
 import { z } from 'zod';
 import {
   modelTierSchema,
-  planDraftSchema,
   planQuestionSchema,
   type ApprovedPlan,
   type EditPlanDraftRequest,
@@ -17,7 +16,7 @@ import {
   type StartPlanRequest,
   type TargetRepo,
 } from '../shared/api.ts';
-import { planOutcomeSchema, type AgentRunner, type PlanOutcome } from './agent-runner.ts';
+import { planOutcomeSchema, plannerDraftSchema, type AgentRunner, type PlanOutcome } from './agent-runner.ts';
 import type { Clock } from './clock.ts';
 import type { Store, StoredPlan } from './store.ts';
 import { RepoWorkspace } from './workspace.ts';
@@ -46,11 +45,11 @@ export type PlannerDeps = {
 const turnSchema = planOutcomeSchema.refine((r) => r.questions.length > 0 || r.draft !== null, {
   message: 'a Planner turn must ask a question or return a draft',
 });
+// Once a Plan has a draft, every turn returns the whole current one: a round without
+// it would leave the old draft showing as current.
+const redraftSchema = planOutcomeSchema.extend({ draft: plannerDraftSchema });
 // After "just draft it": no more questions, and the draft is required.
-const justDraftSchema = planOutcomeSchema.extend({
-  questions: z.array(planQuestionSchema).max(0),
-  draft: planDraftSchema,
-});
+const justDraftSchema = redraftSchema.extend({ questions: z.array(planQuestionSchema).max(0) });
 
 const INTERVIEW_RULES = `You are the Planner. Read the Target Repo in your working folder (read-only) before you ask anything, so your questions are grounded in the real code.
 Interview the user in rounds: each round is a short list of questions, each with your recommended answer, so the user can reply "yes" or in their own words. Keep going until you share an understanding, then stop asking.
@@ -183,10 +182,12 @@ export class Planner {
     const plan = store.getPlan(id);
     if (!plan) throw new PlanNotFound(`no Plan ${id}`);
     this.requireEditable(plan);
-    if (plan.status === 'thinking') throw new PlanBusy(`Plan ${id} is waiting on the Planner`);
+    const justDraft = req.justDraft === true || isJustDraft(req.text);
+    // "Just draft it" works at any point: it cuts the running turn short and takes its place.
+    if (plan.status === 'thinking' && !justDraft) throw new PlanBusy(`Plan ${id} is waiting on the Planner`);
     const repo = store.getTargetRepo(plan.repoId);
     if (repo && store.isTargetRepoRemoving(repo.id)) throw new PlanBusy(`${repo.owner}/${repo.name} is being removed`);
-    const justDraft = req.justDraft === true || isJustDraft(req.text);
+    if (plan.status === 'thinking') this.aborts.get(id)?.abort();
     store.addPlanMessage(id, { from: 'user', text: req.text ?? 'Just draft it.', justDraft, at: clock.now().toISOString() });
     store.updatePlan(id, { status: 'thinking' });
     this.emit(id);
@@ -230,8 +231,10 @@ export class Planner {
     while (this.inFlight.size > 0) await Promise.allSettled([...this.inFlight]);
   }
 
+  // A new turn waits for the Plan's previous one to let go, so one Plan never runs two at once.
   private startTurn(id: number): void {
-    const turn = this.turn(id);
+    const previous = this.turns.get(id) ?? Promise.resolve();
+    const turn = previous.catch(() => undefined).then(() => this.turn(id));
     this.turns.set(id, turn);
     this.track(turn);
     void turn.catch(() => undefined).finally(() => {
@@ -334,8 +337,16 @@ export class Planner {
     const messages = store.listPlanMessages(id);
     const last = messages.at(-1);
     if (last?.from !== 'user') throw new Error('nothing for the Planner to answer');
-    const schema = last.justDraft ? justDraftSchema : turnSchema;
-    const request = last.justDraft ? `${JUST_DRAFT}\n\n${last.text}` : last.text;
+    // A resumed session gets what the user said since the Planner last answered (several
+    // messages when "just draft it" cut a turn short). A new session gets the idea and
+    // everything after it: a failed first turn left no session that remembers them.
+    const sinceAnswer = messages.slice(messages.findLastIndex((m) => m.from === 'planner') + 1);
+    const said = (plan.sessionId ? sinceAnswer : messages)
+      .filter((m) => m.from === 'user')
+      .map((m) => m.text)
+      .join('\n\n');
+    const schema = last.justDraft ? justDraftSchema : plan.draft ? redraftSchema : turnSchema;
+    const request = last.justDraft ? `${JUST_DRAFT}\n\n${said}` : said;
     const reply = plan.draft
       ? [request, "Use the current Plan draft below as the basis for your reply, including the user's direct edits. Return the full updated draft when you redraw it.", JSON.stringify(plan.draft, null, 2)].join('\n\n')
       : request;
