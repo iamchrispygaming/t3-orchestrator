@@ -139,6 +139,16 @@ export class RepoWorkspace {
     }
   }
 
+  // Deletes the Ticket's worktree and scratch folder; its branch stays in the clone.
+  removeTicket(issueNumber: number): Promise<void> {
+    return serially(this.gitDir, async () => {
+      const { worktree, scratch } = this.ticketFolders(issueNumber);
+      await rm(worktree, { recursive: true, force: true, maxRetries: 5 });
+      await rm(scratch, { recursive: true, force: true, maxRetries: 5 });
+      await git(this.gitDir, 'worktree', 'prune');
+    });
+  }
+
   // A fresh detached checkout of the latest default branch for a Planner session to read.
   // Queued with the Tickets' git work: Plans start in parallel on one bare clone too.
   preparePlannerCheckout(planId: number, defaultBranch: string): Promise<TicketFolders> {

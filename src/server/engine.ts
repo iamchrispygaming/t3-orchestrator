@@ -37,7 +37,7 @@ import {
   type Usage,
 } from './agent-runner.ts';
 import type { Clock } from './clock.ts';
-import { deleteRunLogs } from './data-folder.ts';
+import { appendRunLog, deleteRunLogs } from './data-folder.ts';
 import type { FailedJob, GitHub, IssueRef, NewIssue, PullRequestState, RepoSnapshot } from './github.ts';
 import { doorFromLabels, tierFromLabels } from './labels.ts';
 import { PullRequestHeadChanged } from './github.ts';
@@ -905,12 +905,13 @@ export class Engine {
   // itself or through every other issue its PR closed. Re-read each Waiting
   // Ticket's blockers from GitHub, the same evidence registration uses.
   private async merged(ticket: StoredTicket): Promise<void> {
-    const { store, github } = this.deps;
+    const { store, github, clock } = this.deps;
     if (store.getTicket(ticket.id)!.state === 'merged') return;
     this.pendingMerges.delete(ticket.id);
     this.labelObservations.delete(ticket.id);
-    store.transaction(() => store.updateTicket(ticket.id, { state: 'merged', handbackReason: null, fixUp: null }));
+    store.finishTicket(ticket.id, 'merged', clock.now());
     this.emit(ticket.id);
+    await this.removeTicketFolders(ticket);
     for (const waiting of store.waitingTickets()) {
       try {
         const repo = store.getTargetRepo(waiting.repoId)!;
@@ -923,6 +924,18 @@ export class Engine {
       }
     }
     this.schedule();
+  }
+
+  // A Merged (or cancelled) Ticket's worktree and scratch folder go; a failed delete
+  // is left for the next cleanup.
+  private async removeTicketFolders(ticket: StoredTicket): Promise<void> {
+    const repo = this.deps.store.getTargetRepo(ticket.repoId);
+    if (!repo) return;
+    try {
+      await new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name).removeTicket(ticket.issueNumber);
+    } catch (error) {
+      this.deps.log(`Could not delete the worktree of Ticket ${ticket.id}`, error);
+    }
   }
 
   private emitOutput(id: number, text: string): void {
@@ -1095,7 +1108,9 @@ export class Engine {
         return store.startRun(id, ticket.tier, clock.now());
       });
       this.emit(id);
-      agentEnd = await this.runAgent('run', id, ticket.tier, folders, runOutcomeSchema, instructions, runTimeLimitMinutes, signal);
+      agentEnd = await this.runAgent(
+        'run', id, ticket.tier, folders, runOutcomeSchema, instructions, runTimeLimitMinutes, signal, { runId },
+      );
     } finally {
       this.freeSlot(slotAgent);
     }
@@ -1346,7 +1361,7 @@ export class Engine {
             codeReviewSkill,
           ].join('\n\n');
           return this.runAgent(
-            'review', id, tier, folders, reviewOutcomeSchema, instructions, runTimeLimitMinutes, signal, base,
+            'review', id, tier, folders, reviewOutcomeSchema, instructions, runTimeLimitMinutes, signal, { reviewBase: base },
           );
         });
       } catch (error) {
@@ -1418,7 +1433,7 @@ export class Engine {
     instructions: string,
     timeLimitMinutes: number,
     workSignal: AbortSignal,
-    reviewBase?: string,
+    { runId, reviewBase }: { runId?: number; reviewBase?: string },
   ): Promise<AgentEnd<z.infer<S>>> {
     if (workSignal.aborted) return { kind: 'stopped' };
     const timeoutMs = timeLimitMinutes * 60_000;
@@ -1453,6 +1468,12 @@ export class Engine {
         const step = await Promise.race([iterator.next(), aborted]);
         if (step === 'aborted' || step.done) break;
         const event = step.value;
+        // A log that can't be written costs the log, never the Run.
+        if (runId !== undefined) {
+          await appendRunLog(this.deps.dataFolder, runId, event).catch((error) =>
+            this.deps.log(`Could not write the log of Run ${runId}`, error),
+          );
+        }
         if (event.type === 'text') this.emitOutput(ticketId, event.text);
         if (event.type === 'rate-limit') {
           this.recordQuota(event);
