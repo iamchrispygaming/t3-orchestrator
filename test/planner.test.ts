@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createServer, type Server } from '../src/server/server.ts';
@@ -9,6 +8,7 @@ import { drafted, FakeAgentRunner, round } from './support/fake-agent-runner.ts'
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { createBareRemote, git } from './support/git.ts';
+import { createTestFolder } from './support/test-folder.ts';
 
 const opusHigh = { agent: 'claude', model: 'opus', effort: 'high' } as const;
 
@@ -45,18 +45,17 @@ describe('the Planner interview', () => {
   let servers: Server[];
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 't3o-test-'));
+    servers = [];
+    root = createTestFolder();
     dataDir = join(root, 'data');
     remote = createBareRemote(root);
     github = new FakeGitHub();
     github.addRepo('acme', 'widgets', remote);
     agent = new FakeAgentRunner();
-    servers = [];
   });
 
   afterEach(async () => {
     for (const server of servers) await server.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   function start() {

@@ -1,5 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { RunRequest } from '../src/server/agent-runner.ts';
@@ -10,6 +9,7 @@ import { approve, delay, done, FakeAgentRunner, hang, noResult, quotaHit } from 
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { commitFile, createBareRemote, git } from './support/git.ts';
+import { createTestFolder } from './support/test-folder.ts';
 
 // The Spec's default Ladder, least to most capable.
 const haiku: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
@@ -38,19 +38,18 @@ describe('Escalation', () => {
   let servers: Server[];
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 't3o-test-'));
+    servers = [];
+    root = createTestFolder();
     remote = createBareRemote(root);
     github = new FakeGitHub();
     github.addRepo('acme', 'widgets', remote);
     github.addIssue('acme', 'widgets', { number: 7, title: 'Add a greeting file', body: 'Write hello.txt.' });
     agent = new FakeAgentRunner();
     clock = new FakeClock('2026-01-01T09:00:00.000Z');
-    servers = [];
   });
 
   afterEach(async () => {
     for (const server of servers) await server.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   function start() {

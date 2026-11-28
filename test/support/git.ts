@@ -16,7 +16,7 @@ const author = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid']
 export function commitFile(cwd: string, file: string, content: string, message: string): void {
   writeFileSync(join(cwd, file), content);
   git(cwd, 'add', file);
-  git(cwd, ...author, 'commit', '-m', message);
+  git(cwd, ...author, 'commit', '--no-gpg-sign', '-m', message);
 }
 
 // A local bare repo standing in for the GitHub remote, with one commit on `main`.

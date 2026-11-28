@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -12,6 +11,7 @@ import { FakeGhAuth } from './support/fake-gh-auth.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote, git } from './support/git.ts';
+import { createTestFolder } from './support/test-folder.ts';
 
 const tier: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
 const TOKEN = 'gho_fakeTokenThatMustNeverReachTheDisk';
@@ -28,20 +28,19 @@ describe('Target Repos', () => {
   let tokensGivenToGitHub: string[];
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 't3o-test-'));
+    servers = [];
+    root = createTestFolder();
     currentRoot = root;
     dataDir = join(root, 'data');
     github = new FakeGitHub();
     github.addRepo('acme', 'widgets', createBareRemote(root));
     ghAuth = new FakeGhAuth(TOKEN);
     agent = new FakeAgentRunner();
-    servers = [];
     tokensGivenToGitHub = [];
   });
 
   afterEach(async () => {
     for (const server of servers) await server.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   async function start() {

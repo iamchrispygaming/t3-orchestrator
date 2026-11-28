@@ -42,7 +42,8 @@ export type ServerDeps = {
 
 export type Server = {
   app: Hono;
-  close(): Promise<void>;
+  // Returns how many SSE connections were still open at shutdown.
+  close(): Promise<number>;
 };
 
 export type StartDeps = Omit<ServerDeps, 'github'> & {
@@ -203,8 +204,12 @@ export function createServer(deps: ServerDeps): Server {
       const unsubscribePlans = planner.subscribe(send);
       send({ type: 'snapshot', tickets: engine.tickets(), plans: planner.plans() });
       await new Promise<void>((resolve) => {
-        openStreams.add(resolve);
-        stream.onAbort(resolve);
+        const end = () => {
+          openStreams.delete(end);
+          resolve();
+        };
+        openStreams.add(end);
+        stream.onAbort(end);
       });
       unsubscribeTickets();
       unsubscribeOutput();
@@ -228,8 +233,10 @@ export function createServer(deps: ServerDeps): Server {
     app,
     async close() {
       await Promise.all([engine.stop(), planner.stop()]);
+      const closedStreams = openStreams.size;
       for (const end of openStreams) end();
       store.close();
+      return closedStreams;
     },
   };
 }
