@@ -1,7 +1,6 @@
 // What the dashboard reads from the API: live Agent output, the Run and Review
 // story behind a Ticket, and the built web UI itself.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createServer, type Server } from '../src/server/server.ts';
@@ -12,6 +11,7 @@ import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote } from './support/git.ts';
+import { createTestFolder } from './support/test-folder.ts';
 
 const tier: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
 
@@ -22,17 +22,16 @@ describe('the dashboard API', () => {
   let servers: Server[];
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 't3o-test-'));
+    servers = [];
+    root = createTestFolder();
     github = new FakeGitHub();
     github.addRepo('acme', 'widgets', createBareRemote(root));
     github.addIssue('acme', 'widgets', { number: 7, title: 'Add a greeting file', body: 'Write hello.txt.' });
     agent = new FakeAgentRunner();
-    servers = [];
   });
 
   afterEach(async () => {
     for (const server of servers) await server.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   function start(extra: { webRoot?: string } = {}) {
@@ -105,6 +104,26 @@ describe('the dashboard API', () => {
     expect(await matchingIds(request, `?q=greeting&repoId=${gadgets.id}`)).toEqual([second.id]);
     expect(await matchingIds(request, '?q=%20')).toEqual([first.id, second.id, third.id]);
     expect(await matchingIds(request, '?q=missing')).toEqual([]);
+  });
+
+  it('shuts down only the connected SSE client after several reconnects', async () => {
+    const { request } = start();
+
+    for (let i = 0; i < 5; i++) {
+      const response = await request('/api/events');
+      const reader = response.body!.getReader();
+      const snapshot = await reader.read();
+      await reader.cancel();
+      expect(new TextDecoder().decode(snapshot.value)).toContain('event: snapshot');
+    }
+
+    const response = await request('/api/events');
+    const reader = response.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain('event: snapshot');
+
+    const server = servers.pop()!;
+    expect(await server.close()).toBe(1);
+    expect(await reader.read()).toEqual({ done: true, value: undefined });
   });
 
   it("streams the running Agent's output lines over SSE, tagged with the Ticket", async () => {

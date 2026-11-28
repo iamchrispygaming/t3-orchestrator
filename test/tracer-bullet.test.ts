@@ -1,5 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createServer, type Server } from '../src/server/server.ts';
@@ -10,6 +9,7 @@ import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote } from './support/git.ts';
+import { createTestFolder } from './support/test-folder.ts';
 
 const tier: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
 const minutes = (n: number) => n * 60_000;
@@ -24,7 +24,8 @@ describe('a hand-made Two-way Ticket on the fake Agent', () => {
   let servers: Server[];
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 't3o-test-'));
+    servers = [];
+    root = createTestFolder();
     dataDir = join(root, 'data');
     github = new FakeGitHub();
     github.addRepo('acme', 'widgets', createBareRemote(root));
@@ -32,12 +33,10 @@ describe('a hand-made Two-way Ticket on the fake Agent', () => {
     agent = new FakeAgentRunner();
     clock = new FakeClock('2026-01-01T09:00:00.000Z');
     notifier = new FakeNotifier();
-    servers = [];
   });
 
   afterEach(async () => {
     for (const server of servers) await server.close();
-    rmSync(root, { recursive: true, force: true });
   });
 
   function start(dataDirOverride: string = dataDir) {

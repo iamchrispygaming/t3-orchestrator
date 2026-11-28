@@ -1,5 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { RunRequest } from '../src/server/agent-runner.ts';
@@ -11,6 +10,7 @@ import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub, type BlockerSpec } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote } from './support/git.ts';
+import { createTestFolder } from './support/test-folder.ts';
 
 const claude: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
 const codex: ModelTier = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'low' };
@@ -23,9 +23,9 @@ describe('blockers, queue order and per-Agent parallel slots', () => {
   let github: FakeGitHub;
   let agent: FakeAgentRunner;
   let clock: FakeClock;
-  let server: Server;
+  let server: Server | undefined;
   let api: ApiClient;
-  let events: EventStream;
+  let events: EventStream | undefined;
   // Runs the fake Agent has started and not yet finished, by issue number.
   let open: Map<number, Gate>;
   let started: number[];
@@ -33,10 +33,13 @@ describe('blockers, queue order and per-Agent parallel slots', () => {
   let seen: { issue: number; state: TicketState }[];
   let waiters: { issue: number; state: TicketState; resolve: () => void }[];
   let issueOf: Map<number, number>; // Ticket id -> issue number
-  let pump: Promise<void>;
+  let pump: Promise<void> | undefined;
 
   beforeEach(async () => {
-    root = mkdtempSync(join(tmpdir(), 't3o-test-'));
+    server = undefined;
+    events = undefined;
+    pump = undefined;
+    root = createTestFolder();
     github = new FakeGitHub();
     for (const name of ['widgets', 'gadgets']) {
       const remoteRoot = join(root, `${name}-remote`);
@@ -78,11 +81,12 @@ describe('blockers, queue order and per-Agent parallel slots', () => {
     agent.otherwise('review', () => approve());
 
     start();
-    events = await api.events();
-    expect((await events.next()).type).toBe('snapshot');
+    const stream = await api.events();
+    events = stream;
+    expect((await stream.next()).type).toBe('snapshot');
     pump = (async () => {
       for (;;) {
-        const event = await events.next().catch(() => undefined);
+        const event = await stream.next().catch(() => undefined);
         if (!event) return;
         if (event.type !== 'ticket') continue;
         const issue = event.ticket.issueNumber;
@@ -96,16 +100,16 @@ describe('blockers, queue order and per-Agent parallel slots', () => {
   });
 
   afterEach(async () => {
-    await events.close();
+    await events?.close();
     await pump;
+    if (!server) return;
     const closing = server.close();
     github.releaseChecks();
     await closing;
-    rmSync(root, { recursive: true, force: true });
   });
 
   function start() {
-    server = createServer({
+    const instance = createServer({
       env: { T3O_DATA_DIR: join(root, 'data') },
       github,
       agentRunner: agent,
@@ -113,7 +117,8 @@ describe('blockers, queue order and per-Agent parallel slots', () => {
       notifier: new FakeNotifier(),
       log: () => {},
     });
-    api = createApiClient((path, init) => Promise.resolve(server.app.request(path, init)));
+    server = instance;
+    api = createApiClient((path, init) => Promise.resolve(instance.app.request(path, init)));
   }
 
   async function approvePlan(req: Parameters<ApiClient['registerApprovedPlan']>[0]) {
@@ -278,9 +283,9 @@ describe('blockers, queue order and per-Agent parallel slots', () => {
 
   it('keeps the parallel limit setting across a restart', async () => {
     await api.updateParallelLimits({ codex: 1 });
-    await events.close();
+    await events!.close();
     await pump;
-    await server.close();
+    await server!.close();
 
     start();
     events = await api.events();
