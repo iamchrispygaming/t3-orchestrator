@@ -25,7 +25,7 @@ import { resolveDataFolder } from './data-folder.ts';
 import { Engine, NotFound, Refused } from './engine.ts';
 import { GhNotLoggedIn, type GhAuth } from './gh-auth.ts';
 import type { GitHub } from './github.ts';
-import { isJson, localGuard, NotJson } from './local-guard.ts';
+import { isJson, localGuard, NotJson, type LocalApiEnv } from './local-guard.ts';
 import { silentNotifier, type Notifier } from './notifier.ts';
 import { PlanBusy, Planner, PlanNotFound } from './planner.ts';
 import { Store } from './store.ts';
@@ -40,11 +40,10 @@ export type ServerDeps = {
   log?: (message: string, error?: unknown) => void;
   webRoot?: string; // the built web UI, served at /; none in API-only tests
   port?: number; // the port it listens on; none for in-process requests to http://localhost/
-  devOrigins?: string[]; // the Vite dev server's origins under `npm run dev`
 };
 
 export type Server = {
-  app: Hono;
+  app: Hono<LocalApiEnv>;
   // Returns how many SSE connections were still open at shutdown.
   close(): Promise<number>;
 };
@@ -87,9 +86,9 @@ export function createServer(deps: ServerDeps): Server {
   planner.resume();
   const openStreams = new Set<() => void>();
 
-  const app = new Hono();
+  const app = new Hono<LocalApiEnv>();
 
-  app.use('*', localGuard({ port: deps.port, devOrigins: deps.devOrigins }));
+  app.use('*', localGuard(deps.port));
 
   // Only a JSON body: a cross-site page can send text/plain without a preflight.
   async function parseBody<S extends z.ZodType>(c: Context, schema: S) {

@@ -2,27 +2,30 @@
 // page the user visits can aim requests at it: a hostile domain re-resolved to
 // 127.0.0.1 (DNS rebinding) arrives with its own Host, and a plain cross-site
 // request (no preflight) arrives with the other site's Origin.
+import type { HttpBindings } from '@hono/node-server';
 import type { MiddlewareHandler } from 'hono';
 
-export type LocalGuardOptions = {
-  // The port the server listens on; none for in-process requests to http://localhost/.
-  port?: number;
-  // Other origins the dashboard is served from: the Vite dev server under `npm run dev`.
-  devOrigins?: string[];
-};
+export function loopbackOrigin(host: string | undefined, port: number | undefined): string | undefined {
+  if (port === undefined) return;
+  const authority = host?.toLowerCase();
+  for (const name of ['127.0.0.1', 'localhost']) {
+    if (port === 80 && (authority === name || authority === `${name}:80`)) return `http://${name}`;
+    if (authority === `${name}:${port}`) return `http://${authority}`;
+  }
+}
 
-export function localGuard({ port, devOrigins = [] }: LocalGuardOptions): MiddlewareHandler {
-  const suffix = port === undefined || port === 80 ? '' : `:${port}`; // a URL drops the default port
-  const hosts = new Set(['127.0.0.1', 'localhost'].map((name) => name + suffix));
-  const origins = new Set([...[...hosts].map((host) => `http://${host}`), ...devOrigins]);
+export type LocalApiEnv = { Bindings?: HttpBindings };
 
+export function localGuard(port = 80): MiddlewareHandler<LocalApiEnv> {
   return async (c, next) => {
-    // @hono/node-server builds the request URL from the Host header.
-    if (!hosts.has(new URL(c.req.url).host)) return c.json({ error: 'refused: unknown Host' }, 403);
-    // Browsers send Origin on every cross-site request that could change state;
-    // tools like curl send none.
-    const origin = c.req.header('origin');
-    if (origin !== undefined && !origins.has(origin)) return c.json({ error: 'refused: foreign Origin' }, 403);
+    // At the listener the request target and the supplied Host are independent.
+    // Only in-process API calls may use the URL as a stand-in for Host.
+    const incoming = c.env?.incoming;
+    const host = incoming ? incoming.headersDistinct.host?.join(',') : c.req.header('host') ?? new URL(c.req.url).host;
+    const self = loopbackOrigin(host, incoming ? incoming.socket.localPort : port);
+    if (!self) return c.json({ error: 'refused: unknown Host' }, 403);
+    const origin = incoming ? incoming.headersDistinct.origin?.join(',') : c.req.header('origin');
+    if (origin !== undefined && origin !== self) return c.json({ error: 'refused: foreign Origin' }, 403);
     await next();
   };
 }
