@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { repoFolder } from './data-folder.ts';
+import { assertDataPath, repoFolder } from './data-folder.ts';
 
 const run = promisify(execFile);
 
@@ -35,11 +35,13 @@ function serially<T>(key: string, work: () => Promise<T>): Promise<T> {
 
 export class RepoWorkspace {
   readonly root: string;
+  private readonly dataFolder: string;
   private readonly gitDir: string;
 
   // One folder per repo whatever the spelling: GitHub ignores case in owner/repo,
   // and so do the default Windows and macOS filesystems.
   constructor(dataFolder: string, owner: string, name: string) {
+    this.dataFolder = dataFolder;
     this.root = repoFolder(dataFolder, owner, name);
     this.gitDir = join(this.root, 'git');
   }
@@ -76,6 +78,9 @@ export class RepoWorkspace {
       const { worktree, scratch } = folders;
       await git(this.gitDir, 'fetch', '--prune', 'origin');
       if (!canStart()) return undefined;
+      assertDataPath(this.dataFolder, worktree);
+      assertDataPath(this.dataFolder, scratch);
+      assertDataPath(this.dataFolder, join(this.gitDir, 'worktrees'));
       if (existsSync(worktree)) {
         if (!reset) {
           const checkedOut = await git(worktree, 'symbolic-ref', '--short', 'HEAD');
@@ -143,7 +148,11 @@ export class RepoWorkspace {
   removeTicket(issueNumber: number): Promise<void> {
     return serially(this.gitDir, async () => {
       const { worktree, scratch } = this.ticketFolders(issueNumber);
+      assertDataPath(this.dataFolder, worktree);
+      assertDataPath(this.dataFolder, scratch);
+      assertDataPath(this.dataFolder, join(this.gitDir, 'worktrees'));
       await rm(worktree, { recursive: true, force: true, maxRetries: 5 });
+      assertDataPath(this.dataFolder, scratch);
       await rm(scratch, { recursive: true, force: true, maxRetries: 5 });
       await git(this.gitDir, 'worktree', 'prune');
     });
@@ -167,13 +176,18 @@ export class RepoWorkspace {
 
   async removePlannerCheckout(planId: number): Promise<void> {
     const { worktree, scratch } = this.plannerFolders(planId);
+    assertDataPath(this.dataFolder, worktree);
+    assertDataPath(this.dataFolder, scratch);
+    assertDataPath(this.dataFolder, join(this.gitDir, 'worktrees'));
     await rm(worktree, { recursive: true, force: true });
+    assertDataPath(this.dataFolder, scratch);
     await rm(scratch, { recursive: true, force: true });
     await serially(this.gitDir, () => git(this.gitDir, 'worktree', 'prune'));
   }
 
   // Deletes the clone along with every worktree and scratch folder.
   async remove(): Promise<void> {
+    assertDataPath(this.dataFolder, this.root);
     await rm(this.root, { recursive: true, force: true, maxRetries: 5 });
   }
 

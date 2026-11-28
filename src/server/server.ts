@@ -71,7 +71,7 @@ export async function startServer(deps: StartDeps): Promise<Server> {
 export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, { type: 'rate-limit' }>): Server {
   const dataFolder = resolveDataFolder(deps.env);
   mkdirSync(dataFolder, { recursive: true });
-  const store = new Store(join(dataFolder, 't3o.db'), { backupsFolder: join(dataFolder, 'backups') });
+  const store = new Store(join(dataFolder, 't3o.db'), { dataFolder });
   const clock = deps.clock ?? systemClock;
   const log = deps.log ?? ((message: string, error?: unknown) => console.error(message, error));
   const engine = new Engine({
@@ -120,6 +120,7 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     store,
     clock,
     dataFolder,
+    cleanMergedWorkspace: (ticketId) => engine.cleanMergedWorkspace(ticketId),
     log,
   });
   housekeeping.start();

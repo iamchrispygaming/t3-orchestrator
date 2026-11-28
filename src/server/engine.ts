@@ -911,7 +911,10 @@ export class Engine {
     this.labelObservations.delete(ticket.id);
     store.finishTicket(ticket.id, 'merged', clock.now());
     this.emit(ticket.id);
-    await this.removeTicketFolders(ticket);
+    // Retry can hold the repo lock, and an external merge can arrive during a Run.
+    // Let the caller release the lock and any active work settle before deleting files.
+    const active = this.activeWork.get(ticket.id);
+    this.track(Promise.allSettled(active ? [active.settled] : []).then(() => this.cleanMergedWorkspace(ticket.id)));
     for (const waiting of store.waitingTickets()) {
       try {
         const repo = store.getTargetRepo(waiting.repoId)!;
@@ -926,16 +929,21 @@ export class Engine {
     this.schedule();
   }
 
-  // A Merged (or cancelled) Ticket's worktree and scratch folder go; a failed delete
-  // is left for the next cleanup.
-  private async removeTicketFolders(ticket: StoredTicket): Promise<void> {
-    const repo = this.deps.store.getTargetRepo(ticket.repoId);
+  // Both merge and housekeeping use the registration lock. An old Ticket can
+  // still be around after its repo was removed and re-added at the same path.
+  async cleanMergedWorkspace(ticketId: number): Promise<void> {
+    const { store, dataFolder, log } = this.deps;
+    const ticket = store.getTicket(ticketId);
+    if (!ticket) return;
+    const repo = store.getTargetRepo(ticket.repoId);
     if (!repo) return;
-    try {
-      await new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name).removeTicket(ticket.issueNumber);
-    } catch (error) {
-      this.deps.log(`Could not delete the worktree of Ticket ${ticket.id}`, error);
-    }
+    await this.withRepoLock(repo.owner, repo.name, async () => {
+      if (store.getTicket(ticketId)?.state !== 'merged' || this.activeWork.has(ticketId)) return;
+      if (!store.getTargetRepo(repo.id) || store.isTargetRepoRemoving(repo.id)) return;
+      const workspace = new RepoWorkspace(dataFolder, repo.owner, repo.name);
+      const { worktree, scratch } = workspace.ticketFolders(ticket.issueNumber);
+      if (existsSync(worktree) || existsSync(scratch)) await workspace.removeTicket(ticket.issueNumber);
+    }).catch((error) => log(`Could not delete the workspace of Ticket ${ticketId}`, error));
   }
 
   private emitOutput(id: number, text: string): void {

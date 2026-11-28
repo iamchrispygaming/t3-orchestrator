@@ -1,6 +1,7 @@
+import { lstatSync, realpathSync } from 'node:fs';
 import { appendFile, lstat, mkdir, readdir, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const DATA_FOLDER_ENV = 'T3O_DATA_DIR';
 
@@ -44,15 +45,40 @@ export function runLogPath(dataFolder: string, runId: number): string {
   return join(dataFolder, 'logs', `${runId}.jsonl`);
 }
 
+// Verify the deepest existing ancestor as well as the requested path. This
+// catches Windows junctions and symlinks even if the leaf hasn't been created.
+// Require the expected location so a link cannot redirect to a different repo
+// or managed directory within the data folder either.
+export function assertDataPath(dataFolder: string, path: string): void {
+  const inside = relative(dataFolder, path);
+  if (!inside || isAbsolute(inside) || inside === '..' || inside.startsWith(`..${sep}`)) {
+    throw new Error(`Path is outside the data folder: ${path}`);
+  }
+  const root = realpathSync.native(dataFolder);
+  let existing = resolve(path);
+  while (!lstatSync(existing, { throwIfNoEntry: false })) existing = dirname(existing);
+  const expected = resolve(root, relative(dataFolder, existing));
+  if (relative(expected, realpathSync.native(existing)) !== '') {
+    throw new Error(`Path resolves away from its expected location: ${path}`);
+  }
+}
+
 // One line of a Run's raw Agent output.
 export async function appendRunLog(dataFolder: string, runId: number, event: unknown): Promise<void> {
-  await mkdir(join(dataFolder, 'logs'), { recursive: true });
-  await appendFile(runLogPath(dataFolder, runId), `${JSON.stringify(event)}
+  const path = runLogPath(dataFolder, runId);
+  assertDataPath(dataFolder, path);
+  await mkdir(dirname(path), { recursive: true });
+  assertDataPath(dataFolder, path);
+  await appendFile(path, `${JSON.stringify(event)}
 `);
 }
 
 export async function deleteRunLogs(dataFolder: string, runIds: number[]): Promise<void> {
-  for (const runId of runIds) await rm(runLogPath(dataFolder, runId), { force: true });
+  for (const runId of runIds) {
+    const path = runLogPath(dataFolder, runId);
+    assertDataPath(dataFolder, path);
+    await rm(path, { force: true });
+  }
 }
 
 // Count files without following symlinks out of the data folder. A Run or

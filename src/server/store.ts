@@ -1,7 +1,9 @@
 // The SQLite store (`node:sqlite`): one file, forward migrations at startup.
-import { mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { assertDataPath } from './data-folder.ts';
 import type { Blocker, IssueRef } from './github.ts';
 import type { QuotaReading } from './quota.ts';
 import { costEstimates, type CostEstimate } from './usage.ts';
@@ -232,26 +234,30 @@ export type StoredPlan = {
 export class Store {
   private db: DatabaseSync;
 
-  // `backupsFolder` gets a copy of the database before each startup that migrates it.
-  constructor(path: string, { backupsFolder }: { backupsFolder?: string } = {}) {
+  // An existing database is copied before each pending migration.
+  constructor(path: string, { dataFolder }: { dataFolder?: string } = {}) {
     this.db = new DatabaseSync(path);
-    this.db.exec('PRAGMA foreign_keys = ON');
-    this.migrate(backupsFolder);
+    try {
+      this.migrate(dataFolder);
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
 
   close(): void {
     this.db.close();
   }
 
-  private migrate(backupsFolder: string | undefined): void {
+  private migrate(dataFolder: string | undefined): void {
     const { user_version: applied } = this.db.prepare('PRAGMA user_version').get() as { user_version: number };
-    // A new database (version 0) holds nothing to lose.
-    if (backupsFolder && applied > 0 && applied < migrations.length) this.backUp(backupsFolder, applied);
     // SQLite's way to rebuild a table others point at: foreign keys off (it can't be
     // switched inside a transaction), then every reference checked before committing.
     this.db.exec('PRAGMA foreign_keys = OFF');
     try {
       for (let version = applied; version < migrations.length; version++) {
+        // Skip the initial schema setup of a brand-new database.
+        if (dataFolder && applied > 0) this.backUp(dataFolder, version);
         this.db.exec('BEGIN');
         try {
           this.db.exec(migrations[version]!);
@@ -271,17 +277,34 @@ export class Store {
 
   // Copies the database to `<folder>/t3o-<n>-v<version>.db`, n counting up, and
   // keeps the last BACKUPS_KEPT. VACUUM INTO writes a consistent copy of the open file.
-  private backUp(folder: string, version: number): void {
+  private backUp(dataFolder: string, version: number): void {
+    const folder = join(dataFolder, 'backups');
+    assertDataPath(dataFolder, folder);
     mkdirSync(folder, { recursive: true });
-    const numbered = (files: string[]) =>
-      files
-        .map((file) => ({ file, n: Number(/^t3o-(\d+)-v\d+\.db$/.exec(file)?.[1]) }))
-        .filter((b) => Number.isInteger(b.n))
-        .sort((a, b) => a.n - b.n);
-    const next = (numbered(readdirSync(folder)).at(-1)?.n ?? 0) + 1;
-    this.db.prepare('VACUUM INTO ?').run(join(folder, `t3o-${String(next).padStart(4, '0')}-v${version}.db`));
-    const backups = numbered(readdirSync(folder));
-    for (const { file } of backups.slice(0, -BACKUPS_KEPT)) rmSync(join(folder, file), { force: true });
+    const backups = readdirSync(folder, { withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map(({ name }) => ({ name, n: Number(/^t3o-(\d+)-v\d+\.db$/.exec(name)?.[1]) }))
+      .filter((backup) => Number.isSafeInteger(backup.n))
+      .sort((a, b) => a.n - b.n);
+    const next = (backups.at(-1)?.n ?? 0) + 1;
+    const finalPath = join(folder, `t3o-${String(next).padStart(4, '0')}-v${version}.db`);
+    // An interrupted VACUUM leaves a staging file outside the rotation set.
+    const staged = join(folder, `.partial-${randomUUID()}.db`);
+    assertDataPath(dataFolder, staged);
+    try {
+      this.db.prepare('VACUUM INTO ?').run(staged);
+      assertDataPath(dataFolder, finalPath);
+      renameSync(staged, finalPath);
+    } catch (error) {
+      assertDataPath(dataFolder, staged);
+      rmSync(staged, { force: true });
+      throw error;
+    }
+    for (const { name } of backups.slice(0, -(BACKUPS_KEPT - 1))) {
+      const path = join(folder, name);
+      assertDataPath(dataFolder, path);
+      rmSync(path, { force: true });
+    }
   }
 
   // Every registration gets a fresh id, even for a repo that was added and removed before.
@@ -517,13 +540,16 @@ export class Store {
 
   // Merged (or, later, cancelled): the Ticket's work is over, from `at`.
   finishTicket(id: number, state: Extract<TicketState, 'merged'>, at: Date): void {
-    this.db.prepare('UPDATE tickets SET state = ?, finished_at = ?, review_context = NULL, handback_reason = NULL, fix_up = NULL WHERE id = ?').run(state, at.toISOString(), id);
+    this.db.prepare(
+      `UPDATE tickets SET state = ?, finished_at = ?, review_context = NULL, handback_reason = NULL, fix_up = NULL
+       WHERE id = ?`,
+    ).run(state, at.toISOString(), id);
   }
 
   // Finished Tickets whose finish is at or before `cutoff` and whose Run logs are still kept.
   ticketLogsFinishedBefore(cutoff: Date): { ticketId: number; runIds: number[] }[] {
     const tickets = this.db
-      .prepare('SELECT id FROM tickets WHERE finished_at <= ? AND logs_deleted_at IS NULL ORDER BY id')
+      .prepare("SELECT id FROM tickets WHERE state = 'merged' AND finished_at <= ? AND logs_deleted_at IS NULL ORDER BY id")
       .all(cutoff.toISOString()) as Row[];
     const runs = this.db.prepare('SELECT id FROM runs WHERE ticket_id = ? ORDER BY id');
     return tickets.map((t) => ({
@@ -538,14 +564,14 @@ export class Store {
 
   // Finished Tickets on Target Repos neither removed nor being removed: a removed
   // repo's folder may already belong to a newer registration of the same repo.
-  finishedTicketsOnLiveRepos(): { id: number; owner: string; name: string; issueNumber: number }[] {
+  mergedTicketIdsOnLiveRepos(): number[] {
     const rows = this.db
       .prepare(
-        `SELECT t.id, r.owner, r.name, t.issue_number FROM tickets t JOIN target_repos r ON r.id = t.repo_id
-         WHERE t.finished_at IS NOT NULL AND r.removing_since IS NULL AND r.removed_at IS NULL ORDER BY t.id`,
+        `SELECT t.id FROM tickets t JOIN target_repos r ON r.id = t.repo_id
+         WHERE t.state = 'merged' AND r.removing_since IS NULL AND r.removed_at IS NULL ORDER BY t.id`,
       )
       .all() as Row[];
-    return rows.map((r) => ({ id: Number(r.id), owner: String(r.owner), name: String(r.name), issueNumber: Number(r.issue_number) }));
+    return rows.map((r) => Number(r.id));
   }
 
   logRetentionDays(): number {
