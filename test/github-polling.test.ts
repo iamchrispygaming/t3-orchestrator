@@ -40,6 +40,9 @@ describe('following GitHub by polling', () => {
   let stopEvents: () => Promise<void>;
   // A Run (key `repo#n`) or Review (key `review:repo#n`) in this map waits for its release before it ends.
   let holds: Map<string, Deferred>;
+  // Per issue (key `repo#n`): how each of its next Runs goes, in order; then a Run just succeeds.
+  let releaseGitHub: (() => void)[];
+  let runScript: Map<string, { fail?: boolean; hold?: Deferred }[]>;
 
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), 't3o-test-'));
@@ -52,11 +55,22 @@ describe('following GitHub by polling', () => {
     agent = new FakeAgentRunner();
     clock = new FakeClock('2026-01-01T09:00:00.000Z');
     holds = new Map();
+    runScript = new Map();
+    releaseGitHub = [];
     for (let i = 0; i < 20; i++) {
       agent.script('run', async (req) => {
         const key = `${basename(join(req.cwd, '..', '..'))}#${basename(req.cwd)}`;
-        commitFile(req.cwd, 'hello.txt', 'hello\n', 'Add hello.txt');
-        await holds.get(key)?.promise;
+        commitFile(req.cwd, `hello-${i}.txt`, 'hello\n', 'Add a hello file');
+        const step = runScript.get(key)?.shift();
+        if (step) {
+          await step.hold?.promise;
+          if (step.fail) return done({ status: 'failed', reason: 'scripted failure' });
+        }
+        const held = holds.get(key);
+        if (held) {
+          req.signal.addEventListener('abort', held.release, { once: true });
+          await held.promise;
+        }
         return done(holds.get(key)?.oneWay ? { door: 'one-way' } : {});
       });
       agent.script('review', async (req) => {
@@ -65,10 +79,14 @@ describe('following GitHub by polling', () => {
       });
     }
 
-    server = createServer({ env: { T3O_DATA_DIR: join(root, 'data') }, github, agentRunner: agent, clock });
-    api = createApiClient((path, init) => Promise.resolve(server.app.request(path, init)));
     seen = [];
     waiters = [];
+    await startServer();
+  });
+
+  async function startServer() {
+    server = createServer({ env: { T3O_DATA_DIR: join(root, 'data') }, github, agentRunner: agent, clock });
+    api = createApiClient((path, init) => Promise.resolve(server.app.request(path, init)));
     const events = await api.events();
     let open = true;
     const pump = (async () => {
@@ -88,15 +106,29 @@ describe('following GitHub by polling', () => {
       await events.close();
       await pump;
     };
-  });
+  }
+
+  // Stops the server, as a quit would, and starts a new one on the same data folder.
+  async function restart() {
+    await stopEvents();
+    await server.close();
+    await startServer();
+  }
 
   afterEach(async () => {
     // Free any Run or Review still held, so a failed assertion can't hang server.close().
     for (const hold of holds.values()) hold.release();
+    for (const steps of runScript.values()) for (const step of steps) step.hold?.release();
+    for (const release of releaseGitHub) release();
     await stopEvents();
     await server.close();
     rmSync(root, { recursive: true, force: true });
   });
+
+  function releaseInTeardown<T extends { release: () => void }>(held: T): T {
+    releaseGitHub.push(held.release);
+    return held;
+  }
 
   function reached(id: number, test: (t: Ticket) => boolean): Promise<void> {
     if (seen.some((t) => t.id === id && test(t))) return Promise.resolve();
@@ -204,16 +236,16 @@ describe('following GitHub by polling', () => {
     for (const t of busy) await reached(t.id, (s) => s.state === 'merged');
   });
 
-  it('starts the first Run at a model label a poll saw while the label read before it was in flight', async () => {
+  it('uses a newer poll over an older first-Run label read', async () => {
     const widgets = await addRepo('widgets');
     // Let registration's own read through; hold the next one, made on the way to the first Run.
-    const read = github.holdGetIssue('acme', 'widgets', 7, { skip: 1 });
+    const read = releaseInTeardown(github.holdGetIssue('acme', 'widgets', 7, { skip: 1 }));
     const ticket = await register(widgets, 7, { tier: haiku, labels: ['model:claude:haiku/medium'] });
     await read.arrived;
 
     github.setLabels('acme', 'widgets', 7, ['model:claude:sonnet/medium']);
     await poll();
-    read.release(); // answers with the old haiku label
+    read.release(); // answers with the haiku label it read before the edit
 
     await reached(ticket.id, (t) => t.state === 'merged');
     expect(runTiers('widgets', 7)).toEqual([sonnet]);
@@ -271,7 +303,7 @@ describe('following GitHub by polling', () => {
     const widgets = await addRepo('widgets');
     const ticket = await register(widgets, 7, { door: 'two-way', labels: ['door:two-way'], holdReview: true });
     while (!reviewStarted('widgets', 7)) await settle();
-    const read = github.holdGetIssue('acme', 'widgets', 7);
+    const read = releaseInTeardown(github.holdGetIssue('acme', 'widgets', 7));
     releaseReview('widgets', 7);
     await read.arrived; // the pre-merge read, answering door:two-way
 
@@ -319,7 +351,7 @@ describe('following GitHub by polling', () => {
     const ticket = await register(widgets, 7, { door: 'one-way', labels: ['door:one-way'], holdReview: true });
     while (!reviewStarted('widgets', 7)) await settle();
     github.setLabels('acme', 'widgets', 7, ['door:two-way']); // loosened, not polled yet
-    const read = github.holdGetIssue('acme', 'widgets', 7);
+    const read = releaseInTeardown(github.holdGetIssue('acme', 'widgets', 7));
     releaseReview('widgets', 7);
     await read.arrived; // the pre-merge read, answering door:two-way
 
@@ -334,24 +366,39 @@ describe('following GitHub by polling', () => {
     expect((await api.getTicket(ticket.id)).door).toBe('one-way');
   });
 
-  it('drops a first-Run label read that a later poll overtook, even when that poll changed nothing', async () => {
-    const widgets = await addRepo('widgets');
-    const ticket = await register(widgets, 7, { tier: haiku, labels: ['model:claude:haiku/medium'] });
-    github.setLabels('acme', 'widgets', 7, ['model:claude:sonnet/medium']); // not polled yet
-    const read = github.holdGetIssue('acme', 'widgets', 7);
-    await read.arrived; // the read after worktree setup, answering sonnet
+  for (const order of ['the stale poll', 'the fresh read'] as const) {
+    it(`starts the first Run at the tier its fresh read saw, whatever an older poll says (${order} lands first)`, async () => {
+      // Both Claude slots are busy, so #9 waits Ready while a poll's snapshot is taken.
+      const gadgets = await addRepo('gadgets');
+      const widgets = await addRepo('widgets');
+      const busy = [await register(gadgets, 1, { hold: true }), await register(widgets, 8, { hold: true })];
+      while (agent.calls.length < 2) await settle();
+      const ticket = await register(widgets, 9, { tier: haiku, labels: ['model:claude:haiku/medium'] });
+      github.setLabels('acme', 'widgets', 9, ['model:claude:haiku/medium', 'priority']); // so the poll reads
+      const snapshot = releaseInTeardown(github.holdReadRepo('acme', 'widgets'));
+      await settle();
+      clock.advance(GITHUB_POLL_INTERVAL_MS);
+      await snapshot.arrived; // says haiku
 
-    github.setLabels('acme', 'widgets', 7, ['model:claude:haiku/medium']); // restored
-    await poll(); // sees haiku, which is already the stored tier
-    read.release();
+      github.setLabels('acme', 'widgets', 9, ['model:claude:sonnet/medium']);
+      const read = releaseInTeardown(github.holdGetIssue('acme', 'widgets', 9));
+      release('gadgets', 1); // a slot frees: #9 sets up and reads its labels
+      await read.arrived; // says sonnet
+      const [first, second] = order === 'the stale poll' ? [snapshot, read] : [read, snapshot];
+      first.release();
+      await settle();
+      second.release();
 
-    await reached(ticket.id, (t) => t.state === 'merged');
-    expect(runTiers('widgets', 7)).toEqual([haiku]);
-  });
+      await reached(ticket.id, (t) => t.state === 'merged');
+      expect(runTiers('widgets', 9)).toEqual([sonnet]);
+      release('widgets', 8);
+      for (const t of busy) await reached(t.id, (x) => x.state === 'merged');
+    });
+  }
 
   it('catches a PR merged on GitHub while the Orchestrator was still creating it', async () => {
     const widgets = await addRepo('widgets');
-    const create = github.holdCreatePullRequest();
+    const create = releaseInTeardown(github.holdCreatePullRequest());
     const ticket = await register(widgets, 7, { door: 'one-way' });
     const prNumber = await create.arrived; // open on GitHub; its number not yet back
 
@@ -395,13 +442,13 @@ describe('following GitHub by polling', () => {
       const ticket = await register(widgets, 7, { door: 'two-way', labels: ['door:two-way'], holdReview: true });
       while (!reviewStarted('widgets', 7)) await settle();
       github.setLabels('acme', 'widgets', 7, ['door:two-way', 'priority']); // a change, so the next poll reads the repo
-      const snapshot = github.holdReadRepo();
+      const snapshot = releaseInTeardown(github.holdReadRepo('acme', 'widgets'));
       await settle();
       clock.advance(GITHUB_POLL_INTERVAL_MS);
       await snapshot.arrived; // this poll's snapshot says door:two-way
 
       github.setLabels('acme', 'widgets', 7, ['door:one-way']);
-      const read = github.holdGetIssue('acme', 'widgets', 7);
+      const read = releaseInTeardown(github.holdGetIssue('acme', 'widgets', 7));
       releaseReview('widgets', 7);
       await read.arrived; // the pre-merge read says door:one-way
       const [first, second] = order === 'the stale poll' ? [snapshot, read] : [read, snapshot];
@@ -452,6 +499,115 @@ describe('following GitHub by polling', () => {
     expect(github.pulls('acme', 'widgets').find((p) => p.number === prNumber)?.merged).toBe(false);
   });
 
+  it('never adopts another PR from the Ticket\'s branch before its own PR exists', async () => {
+    const widgets = await addRepo('widgets');
+    const read = releaseInTeardown(github.holdGetIssue('acme', 'widgets', 7, { skip: 1 })); // holds the first Run back
+    const ticket = await register(widgets, 7);
+    await read.arrived;
+    const { branch } = await api.getTicket(ticket.id);
+    const other = github.openPullRequestOnGitHub('acme', 'widgets', {
+      head: branch,
+      base: 'release',
+      title: 'Backport',
+      body: 'Unrelated.',
+    });
+    await poll();
+    read.release();
+
+    await reached(ticket.id, (t) => t.state === 'merged');
+    const pulls = github.pulls('acme', 'widgets');
+    expect(pulls.find((p) => p.number !== other)).toMatchObject({ base: 'main', merged: true });
+    expect(pulls.find((p) => p.number === other)).toMatchObject({ merged: false, body: 'Unrelated.' });
+  });
+
+  it('keeps a Ticket Merged when a Run that was still going fails afterwards', async () => {
+    const widgets = await addRepo('widgets');
+    const held = releaseInTeardown(deferred());
+    runScript.set('widgets#7', [{ fail: true }, { fail: true, hold: held }]);
+    const ticket = await register(widgets, 7, { tier: haiku });
+    while (runTiers('widgets', 7).length < 2) await settle(); // the second Run, after Escalation, is going
+    const { prNumber } = await api.getTicket(ticket.id); // the draft PR the first Run's commits opened
+
+    github.mergeOnGitHub('acme', 'widgets', prNumber!);
+    await poll();
+    await reached(ticket.id, (t) => t.state === 'merged');
+    held.release(); // the second Run now fails
+    let detail = await api.getTicket(ticket.id);
+    while (!detail.runs.some((run) => run.outcome === 'interrupted')) {
+      await settle();
+      detail = await api.getTicket(ticket.id);
+    }
+
+    expect((await api.getTicket(ticket.id)).state).toBe('merged');
+    expect(runTiers('widgets', 7)).toHaveLength(2);
+    const after = seen.filter((t) => t.id === ticket.id).map((t) => t.state);
+    expect(new Set(after.slice(after.indexOf('merged')))).toEqual(new Set(['merged']));
+  });
+
+  it('keeps a Ticket Merged when an outstanding Review approves', async () => {
+    const widgets = await addRepo('widgets');
+    const ticket = await register(widgets, 7, { holdReview: true });
+    while (!reviewStarted('widgets', 7)) await settle();
+    const { prNumber } = await api.getTicket(ticket.id);
+
+    github.mergeOnGitHub('acme', 'widgets', prNumber!);
+    await poll();
+    await reached(ticket.id, (t) => t.state === 'merged');
+    releaseReview('widgets', 7);
+
+    let detail = await api.getTicket(ticket.id);
+    while (!detail.reviews.some((review) => review.verdict === 'approve')) {
+      await settle();
+      detail = await api.getTicket(ticket.id);
+    }
+    expect(detail.state).toBe('merged');
+    expect(github.calls.filter((call) => call.method === 'mergePullRequest')).toEqual([]);
+  });
+
+  it('keeps an unchanged probe to one call when an older one-way read deferred a merge', async () => {
+    const widgets = await addRepo('widgets');
+    const ticket = await register(widgets, 7, { door: 'one-way', labels: ['door:one-way'], holdReview: true });
+    while (!reviewStarted('widgets', 7)) await settle();
+    const read = releaseInTeardown(github.holdGetIssue('acme', 'widgets', 7));
+    releaseReview('widgets', 7);
+    await read.arrived; // the pre-merge read says one-way
+
+    github.setLabels('acme', 'widgets', 7, ['door:two-way']);
+    await poll(); // a changed poll stores two-way
+    read.release(); // disagrees with the stored door: the merge waits
+    await settle();
+    github.calls.length = 0;
+    await poll(); // unchanged
+
+    expect(github.calls.map((c) => c.method)).toEqual(['detectChanges']);
+    expect((await api.getTicket(ticket.id)).state).toBe('reviewing');
+
+    github.setLabels('acme', 'widgets', 7, ['door:two-way', 'priority']);
+    await poll();
+    await reached(ticket.id, (t) => t.state === 'merged');
+  });
+
+  it('keeps a re-routed Ticket\'s prepared worktree across a restart and starts its Run there', async () => {
+    const gadgets = await addRepo('gadgets');
+    const widgets = await addRepo('widgets');
+    await register(gadgets, 1, { tier: solLow, hold: true });
+    await register(widgets, 8, { tier: solLow, hold: true });
+    while (agent.calls.length < 2) await settle();
+    const ticket = await register(widgets, 9, { tier: haiku, labels: ['model:codex:gpt-6.2-sol/low'] });
+    const states = () => seen.filter((t) => t.id === ticket.id).map((t) => t.state);
+    while (!(states().includes('running') && states().at(-1) === 'ready')) await settle();
+    expect(runTiers('widgets', 9)).toEqual([]);
+    const notes = join(root, 'data', 'repos', 'acme', 'widgets', 'work', '9', 'notes.txt');
+    writeFileSync(notes, 'local work\n');
+
+    await restart(); // every slot is free again
+    await poll();
+
+    await reached(ticket.id, (t) => t.state === 'merged');
+    expect(runTiers('widgets', 9)).toEqual([solLow]);
+    expect(existsSync(notes)).toBe(true);
+  });
+
   it('costs an unchanged Target Repo only the change probe on each poll', async () => {
     const widgets = await addRepo('widgets');
     const ticket = await register(widgets, 7);
@@ -482,4 +638,3 @@ describe('following GitHub by polling', () => {
     expect(github.issue('acme', 'widgets', 7)?.labels).toEqual(labels);
   });
 });
-

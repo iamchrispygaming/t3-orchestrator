@@ -59,7 +59,7 @@ export class FakeGitHub implements GitHub {
   private issueLookupStarted: (() => void) | null = null;
   private issueHolds: (Hold & { key: string; skip: number })[] = [];
   private createHold: (Hold & { number?: number }) | undefined;
-  private readRepoHold: Hold | undefined;
+  private readRepoHolds = new Map<string, Hold>();
 
   // Holds issue lookups until release(); `started` resolves when one is waiting.
   holdIssueLookups(): { started: Promise<void>; release: () => void } {
@@ -173,12 +173,12 @@ export class FakeGitHub implements GitHub {
     return { arrived: arrival.promise.then(() => hold.number!), release: () => release.resolve() };
   }
 
-  // Delays the answer to the next readRepo until `release()`: the snapshot is what
-  // GitHub held when the call arrived, so it goes stale while held.
-  holdReadRepo() {
+  // Delays the answer to the repo's next readRepo until `release()`: the snapshot is
+  // what GitHub held when the call arrived, so it goes stale while held.
+  holdReadRepo(owner: string, name: string) {
     const arrival = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    this.readRepoHold = { arrived: arrival.resolve, released: release.promise };
+    this.readRepoHolds.set(`${owner}/${name}`.toLowerCase(), { arrived: arrival.resolve, released: release.promise });
     return { arrived: arrival.promise, release: () => release.resolve() };
   }
 
@@ -362,9 +362,9 @@ export class FakeGitHub implements GitHub {
     this.record('readRepo', owner, name);
     const repo = this.repo(owner, name);
     const snapshot = this.snapshot(repo);
-    const hold = this.readRepoHold;
+    const hold = this.readRepoHolds.get(`${owner}/${name}`.toLowerCase());
     if (hold) {
-      this.readRepoHold = undefined;
+      this.readRepoHolds.delete(`${owner}/${name}`.toLowerCase());
       hold.arrived();
       await hold.released;
     }
@@ -390,6 +390,13 @@ export class FakeGitHub implements GitHub {
         closingIssues: closingIssues(owner, name, p.body),
       })),
     };
+  }
+
+  async getPullRequest(owner: string, name: string, number: number): Promise<{ state: 'open' | 'closed' | 'merged' }> {
+    this.record('getPullRequest', owner, name);
+    const pr = this.repo(owner, name).pulls.find((p) => p.number === number);
+    if (!pr) throw new Error(`no PR #${number} on ${owner}/${name}`);
+    return { state: pr.merged ? 'merged' : pr.state };
   }
 
   private blockerRefs(owner: string, name: string, number: number): IssueRef[] {

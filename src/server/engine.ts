@@ -154,15 +154,10 @@ export class Engine {
   private waitingReviews = new Set<() => void>();
   private fixUps = new Map<number, { head: string; findings: string }>();
   private repoLocks = new Map<string, Promise<void>>();
-  // Per Ticket: how many times a poll has observed its issue's labels, changed or
-  // not. A first-Run label read that a poll overtook is older than what is stored.
+  private labelReadSequence = 0;
   private labelObservations = new Map<number, number>();
-  // Worktrees prepared for a first Run that went back to Ready before starting:
-  // reused as they are, so nothing left in them is lost.
-  private preparedWorktrees = new Map<number, TicketFolders>();
-  // Approved Tickets every Agent called Two-way, whose fresh label read and stored
-  // door disagreed: re-decided after each poll of their repo, by PR number.
-  private pendingMerges = new Map<number, number>();
+  // An approved merge with conflicting door observations waits for a newer snapshot.
+  private pendingMerges = new Map<number, { prNumber: number; read: number }>();
   private decidingMerge = new Set<number>();
   private deps: EngineDeps;
   private quota: Quota;
@@ -375,47 +370,29 @@ export class Engine {
     return { ...plan, tickets };
   }
 
+  beginLabelRead(): number {
+    return ++this.labelReadSequence;
+  }
+
   // Applies one read of a Target Repo from GitHub to its Tickets. Matched by
   // repo and issue number together: Target Repos can share issue numbers.
-  reconcile(repoId: number, snapshot: RepoSnapshot): void {
+  reconcile(repoId: number, snapshot: RepoSnapshot, read: number): void {
     const { store } = this.deps;
     for (const ticket of store.listTickets().filter((t) => t.repoId === repoId)) {
       if (ticket.state === 'merged') continue;
-      const pr = this.trackedPullRequest(ticket, snapshot);
+      const pr = snapshot.pullRequests.find((p) => p.number === ticket.prNumber);
       if (pr?.state === 'merged') {
         this.track(this.merged(ticket));
         continue;
       }
       const issue = snapshot.issues.find((i) => i.number === ticket.issueNumber);
-      if (!issue) continue;
-      // Its own work also reads the labels fresh before the first Run and before merge.
-      this.labelObservations.set(ticket.id, (this.labelObservations.get(ticket.id) ?? 0) + 1);
+      if (!issue || read < (this.labelObservations.get(ticket.id) ?? 0)) continue;
+      this.labelObservations.set(ticket.id, read);
       this.applyLabels(ticket, { door: doorFromLabels(issue.labels), tier: tierFromLabels(issue.labels) });
+      const pending = this.pendingMerges.get(ticket.id);
+      if (pending && read > pending.read) this.track(this.decideMerge(ticket.id, pending.prNumber));
     }
     this.schedule();
-  }
-
-  // Called after every poll of a Target Repo, changed or not: re-decides the merges
-  // waiting for its labels to settle.
-  polled(repoId: number): void {
-    for (const [id, prNumber] of this.pendingMerges) {
-      if (this.deps.store.getTicket(id)?.repoId === repoId) this.track(this.decideMerge(id, prNumber));
-    }
-  }
-
-  // The Ticket's PR in a snapshot: by its recorded number, or, until one is recorded
-  // (the PR may merge while the Orchestrator is still creating it), by its branch,
-  // whose PR number is then recorded. Never by branch once the number is known, so
-  // another PR from the same branch can't stand in for it.
-  private trackedPullRequest(ticket: StoredTicket, snapshot: RepoSnapshot): RepoSnapshot['pullRequests'][number] | undefined {
-    if (ticket.prNumber != null) return snapshot.pullRequests.find((p) => p.number === ticket.prNumber);
-    const byBranch = snapshot.pullRequests.filter((p) => p.head === ticket.branch);
-    const pr = byBranch.find((p) => p.state === 'merged') ?? byBranch[0];
-    if (pr) {
-      this.deps.store.updateTicket(ticket.id, { prNumber: pr.number });
-      this.emit(ticket.id);
-    }
-    return pr;
   }
 
   // A door label edited before merge replaces the planned door. A model label edited
@@ -438,18 +415,18 @@ export class Engine {
     const { store, github } = this.deps;
     const ticket = store.getTicket(id)!;
     const repo = store.getTargetRepo(ticket.repoId)!;
-    const observedBefore = this.labelObservations.get(id) ?? 0;
+    const read = this.beginLabelRead();
     const { labels } = await github.getIssue(repo.owner, repo.name, ticket.issueNumber);
-    // A poll observed the labels after this read started, even if it changed nothing:
-    // what it stored is the newer answer, so this read is dropped.
-    if ((this.labelObservations.get(id) ?? 0) !== observedBefore) return store.getTicket(id)!;
-    this.labelObservations.set(id, observedBefore + 1);
-    return this.applyLabels(store.getTicket(id)!, { door: doorFromLabels(labels), tier: tierFromLabels(labels) });
+    const current = store.getTicket(id)!;
+    // Compare when reads started so an older response cannot overwrite newer labels.
+    if (current.state === 'merged' || read < (this.labelObservations.get(id) ?? 0)) return current;
+    this.labelObservations.set(id, read);
+    return this.applyLabels(current, { door: doorFromLabels(labels), tier: tierFromLabels(labels) });
   }
 
   // Auto-merges a Ticket every Agent called Two-way only when a fresh label read and
   // the stored door both say two-way. Both one-way: the merge Checkpoint. Any
-  // disagreement, in either direction: no merge now; decide again after the next poll.
+  // disagreement waits for a newer snapshot before taking another fresh reading.
   private async decideMerge(id: number, prNumber: number): Promise<void> {
     if (this.decidingMerge.has(id)) return;
     this.decidingMerge.add(id);
@@ -457,23 +434,28 @@ export class Engine {
       const { store, github } = this.deps;
       const ticket = store.getTicket(id)!;
       const repo = store.getTargetRepo(ticket.repoId)!;
-      if (ticket.state === 'merged') return void this.pendingMerges.delete(id);
+      if (ticket.state === 'merged') return;
+      const read = this.beginLabelRead();
       const { labels } = await github.getIssue(repo.owner, repo.name, ticket.issueNumber);
       const stored = store.getTicket(id)!;
-      if (stored.state === 'merged') return void this.pendingMerges.delete(id);
-      // No door label on the issue: the planned door stands.
+      if (stored.state === 'merged') return;
+      const latest = this.labelObservations.get(id) ?? 0;
+      if (read > latest) this.labelObservations.set(id, read);
+      // With no door label, the planned door stands.
       const fresh = doorFromLabels(labels) ?? stored.door;
-      if (fresh !== stored.door) {
-        this.pendingMerges.set(id, prNumber);
-        return;
-      }
-      this.pendingMerges.delete(id);
-      if (stored.door !== 'two-way') {
+      if (stored.door === 'one-way' && (fresh === 'one-way' || latest > read)) {
+        this.pendingMerges.delete(id);
         this.awaitMerge(stored, 'Awaiting merge');
         return;
       }
+      if (fresh !== stored.door) {
+        this.pendingMerges.set(id, { prNumber, read });
+        return;
+      }
+      this.pendingMerges.delete(id);
       if (!stored.publishedHead) return this.awaitMerge(stored, 'Awaiting merge');
       await github.mergePullRequest(repo.owner, repo.name, prNumber, 'squash', stored.publishedHead);
+
       await this.merged(stored);
     } finally {
       this.decidingMerge.delete(id);
@@ -622,6 +604,8 @@ export class Engine {
     const { store, github } = this.deps;
     if (store.getTicket(ticket.id)!.state === 'merged') return;
     this.setState(ticket.id, 'merged');
+    this.pendingMerges.delete(ticket.id);
+    this.labelObservations.delete(ticket.id);
     for (const waiting of store.waitingTickets()) {
       try {
         const repo = store.getTargetRepo(waiting.repoId)!;
@@ -657,6 +641,7 @@ export class Engine {
       return;
     }
     const end = await this.run(id, repo);
+    if (store.getTicket(id)!.state === 'merged') return;
     switch (end.kind) {
       case 'stopped':
         return; // the Run record stays open; restart recovery (#34) redoes it at the same tier
@@ -688,6 +673,7 @@ export class Engine {
   // Exactly one Model Tier up per failure. At the top of the Ladder: Handback.
   private escalate(id: number, outcome: RunOutcomeKind, reason: string): void {
     const ticket = this.deps.store.getTicket(id)!;
+    if (ticket.state === 'merged') return;
     const next = nextTier(this.settings().ladder, ticket.tier);
     if (!next) {
       const handbackReason = `Failed at ${tierLabel(ticket.tier)}, the most capable Model Tier on the Ladder (${outcome}): ${reason}`;
@@ -758,6 +744,7 @@ export class Engine {
           ticket = store.getTicket(id)!;
         }
       }
+      if (store.getTicket(id)!.state === 'merged') return { kind: 'not-a-failure' };
       const instructions = fixUp
         ? `${runInstructions(ticket, null)}\n\n## Review feedback\n\n${fixUp.findings}\n\nAddress these findings on the current branch and commit the fix.`
         : runInstructions(ticket, store.lastFailureNote(id));
@@ -772,6 +759,13 @@ export class Engine {
     // Usage is kept whatever the outcome, a quota hit's and a crash's included.
     if (agentEnd.usage) store.recordRunUsage(runId, priced(ticket.tier, agentEnd.usage));
     if (agentEnd.kind === 'stopped') return { kind: 'stopped' };
+    const mergedOnGitHub = () => store.getTicket(id)!.state === 'merged';
+    const interruptedByMerge = (): RunEnd => {
+      store.endRun(runId, endedAt, 'interrupted', 'the Ticket was merged on GitHub meanwhile');
+      this.emit(id);
+      return { kind: 'not-a-failure' };
+    };
+    if (mergedOnGitHub()) return interruptedByMerge();
     if (agentEnd.kind === 'quota-hit') {
       store.updateTicket(id, { quotaHold: 'same-tier' });
       store.endRun(runId, endedAt, 'quota-hit', "the Agent's quota ran out mid-Run");
@@ -786,6 +780,7 @@ export class Engine {
     }
 
     const fail = (outcome: RunOutcomeKind, reason: string, diagnostics: Diagnostics = {}): RunEnd => {
+      if (mergedOnGitHub()) return interruptedByMerge();
       store.endRun(runId, endedAt, outcome, reason, failureNote(ticket.tier, outcome, reason, diagnostics));
       this.emit(id);
       return { kind: 'failed', outcome, reason };
@@ -806,14 +801,21 @@ export class Engine {
       // Whatever the Run's outcome, its commits go up: the PR opens as a draft
       // after the first Run with commits, and later Runs force-push the branch.
       const commits = await workspace.commitsAhead(ticket.branch, repo.defaultBranch);
+      if (mergedOnGitHub()) return interruptedByMerge();
       let head: string | undefined;
       let prNumber = ticket.prNumber;
       if (commits > 0) {
         head = await workspace.push(ticket.branch, ticket.publishedHead);
+        if (mergedOnGitHub()) return interruptedByMerge();
         store.updateTicket(id, { publishedHead: head });
         if (prNumber === null) {
           const run = agentEnd.kind === 'result' ? agentEnd.result : undefined;
           prNumber = await this.openDraftPullRequest(ticket, repo, run);
+          // A poll may have seen a merge before creation returned the PR number.
+          // Read that exact PR once, then let polling track the recorded number.
+          const pr = await github.getPullRequest(repo.owner, repo.name, prNumber);
+          if (pr.state === 'merged') await this.merged(ticket);
+          if (mergedOnGitHub()) return interruptedByMerge();
         }
       }
 
@@ -846,6 +848,7 @@ export class Engine {
       }
 
       const checks = await github.getChecks(repo.owner, repo.name, head);
+      if (mergedOnGitHub()) return interruptedByMerge();
       if (checks === 'failure') {
         // Red CI is the failure; the job names and log tails are best effort.
         let failedJobs: FailedJob[] = [];
@@ -860,11 +863,14 @@ export class Engine {
       if (checks !== 'success') throw new NotYetHandled(`CI is ${checks}`); // CI wait comes with #30
 
       await github.updatePullRequest(repo.owner, repo.name, prNumber, { body: this.pullRequestBody(ticket, run) });
+      if (mergedOnGitHub()) return interruptedByMerge();
       await github.markPullRequestReady(repo.owner, repo.name, prNumber);
+      if (mergedOnGitHub()) return interruptedByMerge();
       store.endRun(runId, endedAt, 'done', null);
       this.emit(id);
       return { kind: 'succeeded', run, runId, prNumber, head };
     } catch (error) {
+      if (mergedOnGitHub()) return interruptedByMerge();
       if (error instanceof NotYetHandled) throw error;
       if (error instanceof BranchMoved) {
         // Someone pushed to the Ticket's branch: never overwrite their work. Not the
@@ -974,6 +980,7 @@ export class Engine {
       const findings = review?.findings ?? (end.kind === 'crashed' ? end.message : `Review ended ${end.kind}`);
       store.endReview(reviewId, clock.now(), review?.verdict ?? 'unclear', findings);
       this.emit(id);
+      if (store.getTicket(id)!.state === 'merged') return;
       if (end.kind === 'quota-hit') continue;
       if (!review || review.verdict === 'unclear') {
         broken++;

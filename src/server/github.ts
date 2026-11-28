@@ -60,4 +60,6 @@ export interface GitHub {
   // Pass the previous probe's `etag`, or null on a repo's first probe (always a change).
   detectChanges(owner: string, name: string, etag: string | null): Promise<ChangeProbe>;
   readRepo(owner: string, name: string): Promise<RepoSnapshot>;
+  // One PR's state, read once right after the Orchestrator opens it.
+  getPullRequest(owner: string, name: string, number: number): Promise<{ state: 'open' | 'closed' | 'merged' }>;
 }

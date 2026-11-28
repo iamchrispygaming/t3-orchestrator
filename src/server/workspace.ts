@@ -78,6 +78,8 @@ export class RepoWorkspace {
       if (!canStart()) return undefined;
       if (existsSync(worktree)) {
         if (!reset) {
+          const checkedOut = await git(worktree, 'symbolic-ref', '--short', 'HEAD');
+          if (checkedOut !== branch) throw new Error(`Expected ${branch} in ${worktree}, found ${checkedOut}`);
           await mkdir(scratch, { recursive: true });
           return folders;
         }
