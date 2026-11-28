@@ -84,8 +84,7 @@ export class Planner {
   private listeners = new Set<(event: PlanEvent) => void>();
   private inFlight = new Set<Promise<void>>();
   private approvals = new Map<number, Promise<ApprovedPlan>>();
-  private aborts = new Map<number, AbortController>();
-  private turns = new Map<number, Promise<void>>(); // each Plan's turn in progress
+  private turns = new Map<number, { abort: AbortController; done: Promise<void> }>();
   private stopping = new AbortController();
   private deps: PlannerDeps;
 
@@ -187,11 +186,17 @@ export class Planner {
     if (plan.status === 'thinking' && !justDraft) throw new PlanBusy(`Plan ${id} is waiting on the Planner`);
     const repo = store.getTargetRepo(plan.repoId);
     if (repo && store.isTargetRepoRemoving(repo.id)) throw new PlanBusy(`${repo.owner}/${repo.name} is being removed`);
-    if (plan.status === 'thinking') this.aborts.get(id)?.abort();
-    store.addPlanMessage(id, { from: 'user', text: req.text ?? 'Just draft it.', justDraft, at: clock.now().toISOString() });
-    store.updatePlan(id, { status: 'thinking' });
-    this.emit(id);
+    if (plan.status === 'thinking') {
+      // The pending command survives a restart along with the turn it requested.
+      const latest = store.listPlanMessages(id).at(-1);
+      if (latest?.from === 'user' && latest.justDraft) return this.plan(id);
+    }
+    store.transaction(() => {
+      store.addPlanMessage(id, { from: 'user', text: req.text ?? 'Just draft it.', justDraft, at: clock.now().toISOString() });
+      store.updatePlan(id, { status: 'thinking' });
+    });
     this.startTurn(id);
+    this.emit(id);
     return this.plan(id);
   }
 
@@ -201,7 +206,7 @@ export class Planner {
     const plan = store.getPlan(id);
     if (!plan) throw new PlanNotFound(`no Plan ${id}`);
     this.requireEditable(plan);
-    this.aborts.get(id)?.abort();
+    this.turns.get(id)?.abort.abort();
     store.deletePlan(id);
     for (const listener of this.listeners) listener({ type: 'plan-discarded', planId: id });
     await this.workspace(store.getTargetRepo(plan.repoId)!).removePlannerCheckout(id);
@@ -218,8 +223,8 @@ export class Planner {
   // they have let go of the folder. Turns cut short end as failed.
   async stopTurnsOn(repoId: number): Promise<void> {
     const plans = this.deps.store.listPlans().filter((p) => p.repoId === repoId);
-    for (const plan of plans) this.aborts.get(plan.id)?.abort();
-    await Promise.allSettled(plans.map((p) => this.turns.get(p.id)));
+    for (const plan of plans) this.turns.get(plan.id)?.abort.abort();
+    await Promise.allSettled(plans.map((p) => this.turns.get(p.id)?.done));
     for (const plan of plans) {
       if (this.deps.store.getPlan(plan.id)?.status === 'thinking') this.fail(plan.id, 'the Target Repo is being removed');
     }
@@ -233,19 +238,26 @@ export class Planner {
 
   // A new turn waits for the Plan's previous one to let go, so one Plan never runs two at once.
   private startTurn(id: number): void {
-    const previous = this.turns.get(id) ?? Promise.resolve();
-    const turn = previous.catch(() => undefined).then(() => this.turn(id));
+    const previous = this.turns.get(id);
+    const abort = new AbortController();
+    const done = (previous?.done ?? Promise.resolve()).catch(() => undefined).then(() => this.turn(id, abort.signal));
+    const turn = { abort, done };
     this.turns.set(id, turn);
-    this.track(turn);
-    void turn.catch(() => undefined).finally(() => {
+    previous?.abort.abort();
+    this.track(done);
+    void done.catch(() => undefined).finally(() => {
       if (this.turns.get(id) === turn) this.turns.delete(id);
     });
   }
 
   private fail(id: number, reason: string): void {
     const { store, clock } = this.deps;
-    store.addPlanMessage(id, { from: 'planner', text: `The Planner stopped: ${reason}`, round: null, at: clock.now().toISOString() });
-    store.updatePlan(id, { status: 'failed' });
+    store.transaction(() => {
+      store.addPlanMessage(id, {
+        from: 'planner', text: `The Planner stopped: ${reason}`, round: null, at: clock.now().toISOString(),
+      }, { failed: true });
+      store.updatePlan(id, { status: 'failed' });
+    });
     this.emit(id);
   }
 
@@ -275,39 +287,38 @@ export class Planner {
     for (const listener of this.listeners) listener(event);
   }
 
-  private async turn(id: number): Promise<void> {
+  private async turn(id: number, signal: AbortSignal): Promise<void> {
     const { store, clock } = this.deps;
+    const cancelled = () => signal.aborted || this.stopping.signal.aborted || !store.getPlan(id);
+    if (cancelled()) return;
     const repoId = store.getPlan(id)?.repoId;
     // A repo being removed (or gone) takes no Planner work: its folder is about to go.
     if (repoId !== undefined && (!store.getTargetRepo(repoId) || store.isTargetRepoRemoving(repoId))) {
       this.fail(id, 'the Target Repo is being removed');
       return;
     }
-    const abort = new AbortController();
-    this.aborts.set(id, abort);
-    // A discard aborts the turn; ids are never reused, so this also guards a later Plan.
-    const cancelled = () => abort.signal.aborted || this.stopping.signal.aborted || !store.getPlan(id);
     try {
       await this.prepareCheckout(id);
       if (cancelled()) return;
-      const result = await this.ask(id, abort.signal);
+      const result = await this.ask(id, signal);
       if (cancelled()) return; // drop a late result: nothing is saved for a cancelled turn
       const roundsSoFar = store.listPlanMessages(id).filter((m) => m.from === 'planner' && m.round).length;
       const round = result.questions.length > 0 ? { number: roundsSoFar + 1, questions: result.questions } : null;
-      store.addPlanMessage(id, { from: 'planner', text: result.message, round, at: clock.now().toISOString() });
-      store.updatePlan(id, {
-        sessionId: result.sessionId,
-        status: round ? 'asking' : 'drafted',
-        ...(result.draft ? { draft: result.draft } : {}),
+      store.transaction(() => {
+        store.addPlanMessage(id, { from: 'planner', text: result.message, round, at: clock.now().toISOString() });
+        store.updatePlan(id, {
+          sessionId: result.sessionId,
+          status: round ? 'asking' : 'drafted',
+          ...(result.draft ? { draft: result.draft } : {}),
+        });
       });
       this.emit(id);
     } catch (error) {
       // A server stop leaves the turn 'thinking' so the restart redoes it.
-      if (this.stopping.signal.aborted || abort.signal.aborted || !store.getPlan(id)) return;
+      if (cancelled()) return;
       this.deps.log(`Planner turn on Plan ${id} failed`, error);
       this.fail(id, error instanceof Error ? error.message : String(error));
     } finally {
-      if (this.aborts.get(id) === abort) this.aborts.delete(id);
       // A discard during setup can race the checkout into existence again; clear it here.
       if (!store.getPlan(id)) await this.removeCheckout(repoId, id).catch((error) => this.deps.log('Planner checkout cleanup failed', error));
     }
@@ -334,14 +345,11 @@ export class Planner {
     const { store } = this.deps;
     const plan = store.getPlan(id)!;
     const repo = store.getTargetRepo(plan.repoId)!;
-    const messages = store.listPlanMessages(id);
+    // A resumed session gets every unanswered user message. A fresh session needs the idea too.
+    const messages = store.listPlanMessages(id, { sinceLastResult: Boolean(plan.sessionId) });
     const last = messages.at(-1);
     if (last?.from !== 'user') throw new Error('nothing for the Planner to answer');
-    // A resumed session gets what the user said since the Planner last answered (several
-    // messages when "just draft it" cut a turn short). A new session gets the idea and
-    // everything after it: a failed first turn left no session that remembers them.
-    const sinceAnswer = messages.slice(messages.findLastIndex((m) => m.from === 'planner') + 1);
-    const said = (plan.sessionId ? sinceAnswer : messages)
+    const said = messages
       .filter((m) => m.from === 'user')
       .map((m) => m.text)
       .join('\n\n');
