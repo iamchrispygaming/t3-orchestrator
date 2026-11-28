@@ -20,6 +20,7 @@ import {
 import { planOutcomeSchema, type AgentRunner, type PlanOutcome } from './agent-runner.ts';
 import type { Clock } from './clock.ts';
 import type { Store, StoredPlan } from './store.ts';
+import { costEstimateNote } from './usage.ts';
 import { RepoWorkspace } from './workspace.ts';
 
 export const PLANNER_TURN_LIMIT_MS = 60 * 60_000;
@@ -339,9 +340,11 @@ export class Planner {
     const reply = plan.draft
       ? [request, "Use the current Plan draft below as the basis for your reply, including the user's direct edits. Return the full updated draft when you redraw it.", JSON.stringify(plan.draft, null, 2)].join('\n\n')
       : request;
+    // The first turn also gets the Cost estimate per Model Tier, for choosing each Ticket's tier.
+    const costNote = costEstimateNote(store.costHistory());
     const instructions = plan.sessionId
       ? reply
-      : `${INTERVIEW_RULES}\n\nTarget Repo: ${repo.owner}/${repo.name} (default branch ${repo.defaultBranch}).\n\nThe idea:\n\n${reply}`;
+      : `${INTERVIEW_RULES}\n\n${costNote ? `${costNote}\n\n` : ''}Target Repo: ${repo.owner}/${repo.name} (default branch ${repo.defaultBranch}).\n\nThe idea:\n\n${reply}`;
     const folders = this.workspace(repo).plannerFolders(id);
 
     const events = this.deps.agentRunner.start({
