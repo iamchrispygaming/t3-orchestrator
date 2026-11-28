@@ -577,6 +577,7 @@ export class Engine {
     const { runTimeLimitMinutes } = this.settings();
 
     let folders: TicketFolders | undefined;
+    let priorHead: string | undefined;
     let runId: number;
     let agentEnd: AgentEnd<RunOutcome>;
     const canStart = () => {
@@ -592,6 +593,7 @@ export class Engine {
               canStart,
               reset: store.hasRun(id),
             });
+        if (continuing) priorHead = await workspace.branchHead(ticket.branch);
       } catch (error) {
         log('Could not prepare the worktree', error);
         return { kind: 'not-a-failure' };
@@ -675,7 +677,11 @@ export class Engine {
         this.emit(id);
         throw new NotYetHandled(`Run ended needs-permission: ${run.reason}`);
       }
-      if (commits === 0 || prNumber === null) {
+      // A quota retry keeps earlier commits, but those cannot satisfy this Run's success check.
+      const runCommits = priorHead === undefined
+        ? commits
+        : await workspace.commitsAhead(ticket.branch, repo.defaultBranch, priorHead);
+      if (runCommits === 0 || prNumber === null) {
         return fail('no-commits', 'the Run made no commits', { agentReason: run.reason });
       }
 

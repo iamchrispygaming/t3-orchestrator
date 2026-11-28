@@ -103,8 +103,13 @@ export class RepoWorkspace {
     });
   }
 
-  async commitsAhead(branch: string, defaultBranch: string): Promise<number> {
-    return Number(await git(this.gitDir, 'rev-list', '--count', `origin/${defaultBranch}..${branch}`));
+  branchHead(branch: string): Promise<string> {
+    return git(this.gitDir, 'rev-parse', `refs/heads/${branch}`);
+  }
+
+  async commitsAhead(branch: string, defaultBranch: string, priorHead?: string): Promise<number> {
+    const excluded = priorHead === undefined ? [] : [`^${priorHead}`];
+    return Number(await git(this.gitDir, 'rev-list', '--count', `origin/${defaultBranch}..${branch}`, ...excluded));
   }
 
   // A fresh detached checkout of the latest default branch for a Planner session to read.

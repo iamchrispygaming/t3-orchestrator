@@ -267,6 +267,28 @@ describe('usage, Cost and quota', () => {
     expect((await api.getTicket(ticket.id)).runs.map((r) => r.outcome)).toEqual(['quota-hit', 'done']);
   });
 
+  it('requires a resumed Run to make its own commits before the draft can merge', async () => {
+    const repo = await addRepo();
+    agent.script('run', (req) => {
+      commitFile(req.cwd, 'partial.txt', 'half done\n', 'Partial commit');
+      return streaming([rateLimit('codex', 'rejected', inFuture(hours(2)))]);
+    });
+    agent.script('run', () => done());
+
+    const paused = next(1, 'paused');
+    const { ticket } = await register(repo.id, 1, { agent: 'codex', model: 'gpt-6.2-astra', effort: 'high' });
+    await paused;
+    await api.resumeTicket(ticket.id);
+    await until(async () => {
+      const { state } = await api.getTicket(ticket.id);
+      return state === 'handback' || state === 'merged';
+    });
+
+    const detail = await api.getTicket(ticket.id);
+    expect(detail.runs.map((run) => run.outcome)).toEqual(['quota-hit', 'no-commits']);
+    expect(detail.state).toBe('handback');
+  });
+
   it.each(['automatic', 'manual'])('keeps user edits and partial work through %s quota resume', async (resume) => {
     const repo = await addRepo();
     let worktree = '';
