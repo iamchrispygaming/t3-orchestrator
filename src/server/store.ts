@@ -2,6 +2,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { Blocker, IssueRef } from './github.ts';
 import type { QuotaReading } from './quota.ts';
+import { costEstimates, type CostEstimate } from './usage.ts';
 import type {
   Agent,
   Door,
@@ -166,8 +167,8 @@ const SELECT_TICKETS = `SELECT t.*, r.owner || '/' || r.name AS repo
 
 // `publishedHead`: the commit the Orchestrator last pushed to the Ticket's branch.
 // How Routing treats a Ticket's next Run despite quota: 'same-tier' after a quota hit
-// mid-Run (wait for this Agent, never move); 'override' after a manual resume (start now).
-export type QuotaHold = 'same-tier' | 'override';
+// mid-Run (wait for this Agent and resume its worktree); a manual resume overrides the wait.
+export type QuotaHold = 'same-tier' | 'override' | 'override-same-tier';
 
 export type StoredTicket = Ticket & {
   body: string;
@@ -417,6 +418,10 @@ export class Store {
     }
   }
 
+  hasRun(ticketId: number): boolean {
+    return this.db.prepare('SELECT 1 FROM runs WHERE ticket_id = ? LIMIT 1').get(ticketId) !== undefined;
+  }
+
   startRun(ticketId: number, tier: ModelTier, startedAt: Date): number {
     const { lastInsertRowid } = this.db
       .prepare('INSERT INTO runs (ticket_id, tier, started_at) VALUES (?, ?, ?)')
@@ -461,8 +466,8 @@ export class Store {
     return (this.db.prepare(`${SELECT_TICKETS} WHERE t.state = 'paused' ORDER BY t.id`).all() as Row[]).map(toTicket);
   }
 
-  // Every priced Run and Review ever, removed Target Repos' included.
-  costHistory(): CostHistoryRow[] {
+  // The server's pre-run estimate includes priced Runs and Reviews from removed Target Repos.
+  estimateCosts(): CostEstimate[] {
     const rows = this.db
       .prepare(
         `SELECT 'run' AS kind, tier, cost_usd, 0 AS source, id FROM runs WHERE cost_usd IS NOT NULL
@@ -470,11 +475,12 @@ export class Store {
          ORDER BY source, id`,
       )
       .all() as Row[];
-    return rows.map((r) => ({
+    const history = rows.map((r) => ({
       kind: r.kind as CostHistoryRow['kind'],
       tier: JSON.parse(String(r.tier)) as ModelTier,
       costUsd: Number(r.cost_usd),
     }));
+    return costEstimates(history);
   }
 
   getQuotaReading(agent: Agent): QuotaReading | undefined {

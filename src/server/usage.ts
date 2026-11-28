@@ -1,6 +1,6 @@
 // Usage and Cost: what a Run or Review would have cost at API list prices. Claude
 // Code reports dollars itself; Codex reports tokens, priced with the table below.
-// Cost informs Routing and the Planner only; it never reaches the UI.
+// Measured Cost and its estimates stay on the server.
 import type { ModelTier } from '../shared/api.ts';
 import type { Usage } from './agent-runner.ts';
 import { tierLabel } from './ladder.ts';
@@ -58,25 +58,4 @@ export function costEstimates(history: CostHistoryRow[]): CostEstimate[] {
     ...(run.length ? { run: { usd: median(run), count: run.length } } : {}),
     ...(review.length ? { review: { usd: median(review), count: review.length } } : {}),
   }));
-}
-
-// A multiple of the base, to two significant figures: 1, 2, 0.15, 12.
-const multiple = (usd: number, base: number) => `${Number((usd / base).toPrecision(2))}×`;
-
-// The estimate as the Planner reads it when choosing each Ticket's Model Tier: relative
-// Cost only, as multiples of the cheapest Run on record. Never dollars or token counts,
-// so nothing the Planner writes back into a Plan can show the user a Cost.
-export function costEstimateNote(history: CostHistoryRow[]): string | undefined {
-  const estimates = costEstimates(history);
-  const runCosts = estimates.flatMap((e) => (e.run && e.run.usd > 0 ? [e.run.usd] : []));
-  if (runCosts.length === 0) return undefined;
-  const base = Math.min(...runCosts);
-  const lines = estimates.map(({ tier, run, review }) => {
-    const parts = [run && `Run ${multiple(run.usd, base)}`, review && `Review ${multiple(review.usd, base)}`].filter(Boolean);
-    return `- ${tierLabel(tier)}: ${parts.join(', ')}`;
-  });
-  return [
-    'Relative Cost per Model Tier so far, as multiples of the cheapest Run on record. Use it to pick the cheapest capable tier; never repeat these figures to the user.',
-    ...lines,
-  ].join('\n');
 }
