@@ -115,10 +115,11 @@ export async function reviewInstructions(req: RunRequest, env: Record<string, st
 
 type Json = Record<string, unknown>;
 
-const ADAPTER_FIELDS = ['kind', 'usage'];
+const ADAPTER_FIELDS = ['kind', 'usage', 'sessionId'];
 
 // The engine passes the full RunResult schema; the Agent fills all of it but
-// `kind` (fixed by the mode) and `usage` (read from the stream by the adapter).
+// `kind` (fixed by the mode), and `usage` and the Planner's `sessionId` (read from
+// the stream by the adapter).
 export function agentResultSchema(resultSchema: JsonSchema): JsonSchema {
   const properties = Object.fromEntries(
     Object.entries((resultSchema.properties ?? {}) as Json).filter(([key]) => !ADAPTER_FIELDS.includes(key)),
@@ -376,7 +377,7 @@ const HOUSE_RULES: Record<RunMode, string> = {
 
 // The `claude` command line. The instructions go on stdin, which has no length limit.
 export function buildClaudeArgs(
-  req: Pick<RunRequest, 'tier' | 'mode' | 'resultSchema' | 'cwd'>,
+  req: Pick<RunRequest, 'tier' | 'mode' | 'resultSchema' | 'cwd' | 'resumeSessionId'>,
   home: string = homedir(),
   sharedGitDir?: string,
 ): string[] {
@@ -393,6 +394,8 @@ export function buildClaudeArgs(
     '--settings', JSON.stringify(claudePermissions(req.mode, req.cwd, home, sharedGitDir)),
     '--json-schema', JSON.stringify(agentResultSchema(req.resultSchema)),
     '--append-system-prompt', HOUSE_RULES[req.mode],
+    // Continue the earlier session (the Planner's), in the same checkout it ran in.
+    ...(req.resumeSessionId ? ['--resume', req.resumeSessionId] : []),
     ...(req.mode === 'run'
       ? []
       : [
@@ -416,16 +419,22 @@ function usageOf(msg: Json): Usage {
   return usage;
 }
 
-function resultOf(mode: RunMode, msg: Json): RunResult {
+// A Planner turn without a usable answer has no fallback result: it fails with the reason.
+function resultOf(mode: RunMode, msg: Json): RunResult | Error {
   const usage = usageOf(msg);
   const structured = msg.structured_output as Json | undefined;
-  if (mode === 'plan') throw new Error('plan results are not defined on the Run port yet');
+  const text = typeof msg.result === 'string' && msg.result ? `: ${msg.result}` : '';
+  const reason = `Claude Code ended without a structured result (${String(msg.subtype)})${text}`;
+  if (mode === 'plan') {
+    if (!structured || typeof structured !== 'object') return new Error(reason);
+    const sessionId = msg.session_id;
+    if (typeof sessionId !== 'string' || !sessionId) return new Error('Claude Code reported no session id for the Planner turn');
+    return { ...structured, kind: 'plan', sessionId, usage } as RunResult;
+  }
   if (structured && typeof structured === 'object') {
     // The Agent fills everything but `kind` and `usage`, which only the adapter knows.
     return { ...structured, kind: mode, usage } as RunResult;
   }
-  const text = typeof msg.result === 'string' && msg.result ? `: ${msg.result}` : '';
-  const reason = `Claude Code ended without a structured result (${String(msg.subtype)})${text}`;
   if (mode === 'review') return { kind: 'review', verdict: 'unclear', findings: reason, door: 'unclear', usage };
   return { kind: 'run', status: 'failed', reason, prBody: '', door: 'unclear', blastRadius: '', usage };
 }
@@ -433,7 +442,7 @@ function resultOf(mode: RunMode, msg: Json): RunResult {
 // Reads `claude -p --output-format stream-json --verbose` output one line at a time.
 export class ClaudeStream {
   private readonly mode: RunMode;
-  private last: RunResult | undefined;
+  private last: RunResult | Error | undefined;
 
   constructor(mode: RunMode) {
     this.mode = mode;
@@ -463,9 +472,15 @@ export class ClaudeStream {
 
   // The Run's final result, once the process has exited; undefined if it never sent one.
   // A non-zero exit or a kill overrides whatever the Agent reported (Spec story 43).
+  // Throws for a Planner turn that ended cleanly without a usable answer.
   end(exit: ProcessExit = { code: 0, signal: null }): RunResult | undefined {
     const result = this.last;
-    if (!result || (exit.code === 0 && exit.signal === null)) return result;
+    const clean = exit.code === 0 && exit.signal === null;
+    if (result instanceof Error) {
+      if (clean) throw result;
+      return undefined;
+    }
+    if (!result || clean) return result;
     const how = exit.signal ? `was killed by ${exit.signal}` : `exited with code ${String(exit.code)}`;
     // A Planner turn that ends badly has no partial answer worth keeping: report no result.
     if (result.kind === 'plan') return undefined;

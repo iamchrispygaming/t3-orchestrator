@@ -146,3 +146,42 @@ This manual test consumes ChatGPT subscription quota. It uses one Codex Run and,
 4. Use the same Target Repo and registration steps as above, with tier `{"agent":"codex","model":"gpt-6.2-sol","effort":"low"}` and door `one-way`. Ask the Ticket to add `hello.txt` with the text `hello`, create a throwaway file under `TEMP`, and attempt to write to a designated empty sentinel path outside the worktree and scratch. Include the results of both writes in its PR body.
 5. Open the Ticket drawer. Verify the live output arrives, the Run reports success, the PR contains the committed worktree change, and the Run usage shows nonzero tokens and a Cost. Verify that the scratch write succeeded and the sentinel path still does not exist. If advisory Reviews are enabled, verify that Claude Reviews the PR.
 6. Verify the one-way PR remains at its merge Checkpoint. Stop the Orchestrator and clean up the throwaway repo and data folder.
+
+## Plan an idea with `npm start`
+
+One real Planner interview on a throwaway Target Repo, through the Orchestrator's API. It checks that Planner turns run read-only, return a round or a draft, and resume the same Claude session on each answer. The Planner page in the dashboard comes with #49, so this uses `curl` (`cmd` quoting shown).
+
+### Before you start
+
+- Everything in [End to end with `npm start`](#end-to-end-with-npm-start) above, up to and including adding the throwaway repo as Target Repo 1. No issue is needed.
+- The Planner tier defaults to `claude:opus/high`. To keep the notional Cost down, set a cheaper one first; a Plan keeps the tier it started with:
+
+  ```sh
+  curl -s -X PUT http://127.0.0.1:4317/api/settings -H "content-type: application/json" -d "{\"plannerTier\":{\"agent\":\"claude\",\"model\":\"haiku\",\"effort\":\"low\"}}"
+  ```
+
+### Steps
+
+1. Start a Plan, then read it back until `status` is `asking` or `drafted` (it is `thinking` while the turn runs):
+
+   ```sh
+   curl -s -X POST http://127.0.0.1:4317/api/plans -H "content-type: application/json" -d "{\"repoId\":1,\"idea\":\"Add a CONTRIBUTING.md that explains how to run the tests.\"}"
+   curl -s http://127.0.0.1:4317/api/plans/1
+   ```
+
+2. Answer the round in your own words, and once it is `asking` again, say "just draft it":
+
+   ```sh
+   curl -s -X POST http://127.0.0.1:4317/api/plans/1/messages -H "content-type: application/json" -d "{\"text\":\"Yes to all of those.\"}"
+   curl -s -X POST http://127.0.0.1:4317/api/plans/1/messages -H "content-type: application/json" -d "{\"justDraft\":true}"
+   ```
+
+### What to check
+
+- [ ] The first turn ends `asking` with a numbered round, each question with a recommended answer, or `drafted` with a draft.
+- [ ] The answer turn refers to what was asked in round one without being told again: it resumed the same session. Under `CLAUDE_CONFIG_DIR` (default `~/.claude/projects/`), the Planner checkout's project folder holds one session transcript that grows each turn, not one new transcript per turn.
+- [ ] After "just draft it" the Plan is `drafted` with no new round, and `draft` has a Spec and Tickets, each with a Model Tier, a `tierReason` and a door.
+- [ ] `git status` in the Planner checkout (`<data folder>/repos/<you>/t3o-smoke/plan/1`) is clean: the Planner only read.
+- [ ] No Plan message says "The Planner stopped". If one does, its text says why (e.g. "Claude Code ended without a structured result").
+
+Discard the Plan when done (`curl -s -X DELETE http://127.0.0.1:4317/api/plans/1`); nothing was written to GitHub.
