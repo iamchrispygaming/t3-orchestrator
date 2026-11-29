@@ -2,8 +2,8 @@
 // the right with Approve, Discard and the direct edits (Model Tier, door, small
 // text). "New idea" opens a fresh Plan for a chosen Target Repo; every open Plan
 // has a tab. Everything updates from the dashboard's event stream.
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import type { Door, EditPlanDraftRequest, ModelTier, Plan, PlanMessage, PlanRound, PlanStatus, TargetRepo } from '../shared/api.ts';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import type { Door, EditPlanDraftRequest, ModelTier, Plan, PlanMessage, PlanRound, PlanStatus, StartPlanRequest, TargetRepo } from '../shared/api.ts';
 import { Icon } from './icons.tsx';
 import { api } from './live.ts';
 import { tierLabel } from './tickets.ts';
@@ -22,14 +22,17 @@ const STATUS: Record<PlanStatus, { label: string; style: string }> = {
   failed: { label: 'Planner stopped', style: 'text-red-300 bg-red-400/10' },
   publishing: { label: 'Publishing', style: 'text-blue-400 bg-blue-500/10' },
   approved: { label: 'Approved', style: 'text-violet-300 bg-violet-400/10' },
+  paused: { label: 'Paused for quota', style: 'text-orange-300 bg-orange-400/10' },
 };
 
 // The draft can be edited directly whenever the Planner is not mid-turn and approval hasn't started.
-const editable = (plan: Plan) => plan.draft !== null && (plan.status === 'asking' || plan.status === 'drafted' || plan.status === 'failed');
+const editable = (plan: Plan) =>
+  plan.draft !== null && (plan.status === 'asking' || plan.status === 'drafted' || plan.status === 'failed' || plan.status === 'paused');
 const isOpen = (plan: Plan) => plan.status !== 'approved';
 
 function planTitle(plan: Plan): string {
   if (plan.draft) return plan.draft.spec.title;
+  if (plan.seedIssueNumber !== undefined) return `Issue #${plan.seedIssueNumber}`;
   const idea = plan.messages.find((m) => m.from === 'user')?.text ?? `Plan ${plan.id}`;
   return idea.length > 48 ? `${idea.slice(0, 47)}…` : idea;
 }
@@ -144,7 +147,7 @@ export function PlannerPage({ plans, loaded, route, go }: {
       ) : chosen ? (
         <div className="grid min-h-0 grid-cols-2">
           <Chat key={chosen.id} plan={chosen} repo={repoName(chosen.repoId)} />
-          <Draft plan={chosen} repo={repoName(chosen.repoId)} ladder={ladder} onDiscarded={() => go('#/planner')} />
+          <Draft key={chosen.id} plan={chosen} repo={repoName(chosen.repoId)} ladder={ladder} onDiscarded={() => go('#/planner')} />
         </div>
       ) : !loaded ? (
         <p className="p-8 text-mute" role="status">Loading Plans…</p>
@@ -162,15 +165,25 @@ export function PlannerPage({ plans, loaded, route, go }: {
 function NewIdea({ repos, onStarted }: { repos: TargetRepo[] | undefined; onStarted: (plan: Plan) => void }) {
   const [repoId, setRepoId] = useState<number>();
   const [idea, setIdea] = useState('');
+  const [issue, setIssue] = useState('');
   const action = useAction();
   const chosenRepo = repoId ?? repos?.[0]?.id;
+  const issueNumber = /^#?[1-9][0-9]*$/.test(issue.trim()) ? Number(issue.trim().replace('#', '')) : undefined;
+  const issueInvalid = issue.trim() !== '' && issueNumber === undefined;
+  const ready = !issueInvalid && (issueNumber !== undefined || idea.trim() !== '');
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (chosenRepo === undefined || !idea.trim()) return;
-    const plan = await action.run(() => api.startPlan({ repoId: chosenRepo, idea: idea.trim() }));
+    if (chosenRepo === undefined || !ready) return;
+    // From an issue the idea is optional: the issue is the source material.
+    const req: StartPlanRequest =
+      issueNumber !== undefined
+        ? { repoId: chosenRepo, seedIssueNumber: issueNumber, ...(idea.trim() ? { idea: idea.trim() } : {}) }
+        : { repoId: chosenRepo, idea: idea.trim() };
+    const plan = await action.run(() => api.startPlan(req));
     if (plan) {
       setIdea('');
+      setIssue('');
       onStarted(plan);
     }
   }
@@ -200,17 +213,28 @@ function NewIdea({ repos, onStarted }: { repos: TargetRepo[] | undefined; onStar
         </select>
       </label>
       <label className="grid gap-1.5 text-sm">
-        The idea
+        From an existing issue (optional)
+        <input
+          className={`${field} w-40`}
+          value={issue}
+          onChange={(e) => setIssue(e.target.value)}
+          placeholder="#123"
+          aria-invalid={issueInvalid}
+        />
+        {issueInvalid && <span className="text-xs text-red-300">An issue number, such as 123 or #123.</span>}
+      </label>
+      <label className="grid gap-1.5 text-sm">
+        {issueNumber !== undefined ? 'Anything to add to the issue (optional)' : 'The idea'}
         <textarea
           className={`${field} min-h-40`}
           value={idea}
           onChange={(e) => setIdea(e.target.value)}
-          placeholder="What should be built or changed?"
+          placeholder={issueNumber !== undefined ? 'The Planner reads the issue; add what it should know beyond it.' : 'What should be built or changed?'}
           autoFocus
         />
       </label>
       <div className="flex items-center gap-3">
-        <button className="rounded-md bg-blue-600 px-3 py-1.5 text-sm font-semibold hover:bg-blue-500 disabled:opacity-40" disabled={action.busy || !idea.trim()}>
+        <button className="rounded-md bg-blue-600 px-3 py-1.5 text-sm font-semibold hover:bg-blue-500 disabled:opacity-40" disabled={action.busy || !ready}>
           Start planning
         </button>
         {action.error && <span role="alert" className="text-sm text-red-300">{action.error}</span>}
@@ -226,21 +250,40 @@ function openRound(plan: Plan): PlanRound | null {
   return last?.from === 'planner' ? last.round : null;
 }
 
+// What the user has typed but not sent, per Plan, so switching Plans (or pages)
+// and coming back restores it. Answers belong to the round they were typed for.
+type Unsent = { round: number | null; answers: string[]; text: string };
+const unsentByPlan = new Map<number, Unsent>();
+
+function useUnsent(planId: number, round: number | null) {
+  const [unsent, setUnsentState] = useState<Unsent>(() => unsentByPlan.get(planId) ?? { round, answers: [], text: '' });
+  const current = unsent.round === round ? unsent : { round, answers: [], text: unsent.text };
+  const setUnsent = (change: Partial<Unsent>) => {
+    const next = { ...current, ...change };
+    if (next.text === '' && next.answers.every((a) => !a?.trim())) unsentByPlan.delete(planId);
+    else unsentByPlan.set(planId, next);
+    setUnsentState(next);
+  };
+  return [current, setUnsent] as const;
+}
+
 function Chat({ plan, repo }: { plan: Plan; repo: string }) {
   const round = openRound(plan);
-  const [answers, setAnswers] = useState<string[]>([]);
-  const [text, setText] = useState('');
+  const [{ answers, text }, setUnsent] = useUnsent(plan.id, round?.number ?? null);
   const action = useAction();
   const end = useRef<HTMLDivElement>(null);
   const closed = plan.status === 'publishing' || plan.status === 'approved';
+  const paused = plan.status === 'paused';
 
-  useEffect(() => setAnswers([]), [round?.number]);
   useEffect(() => end.current?.scrollIntoView({ block: 'end' }), [plan.messages.length, plan.status]);
 
-  // An answer per question: the user's own words, or yes to the recommendation.
-  function reply(): string {
+  // One part per question: the user's own words, or (when sending answers) yes to the recommendation.
+  function reply(withDefaults: boolean): string {
     const parts = round
-      ? round.questions.map((q, i) => `Q${i + 1}. ${q.question}\n${answers[i]?.trim() || `Yes: ${q.recommended}`}`)
+      ? round.questions.flatMap((q, i) => {
+          const answer = answers[i]?.trim() || (withDefaults ? `Yes: ${q.recommended}` : '');
+          return answer ? [`Q${i + 1}. ${q.question}\n${answer}`] : [];
+        })
       : [];
     if (text.trim()) parts.push(text.trim());
     return parts.join('\n\n');
@@ -248,22 +291,22 @@ function Chat({ plan, repo }: { plan: Plan; repo: string }) {
 
   async function send(event: FormEvent) {
     event.preventDefault();
-    const body = reply();
+    const body = reply(true);
     if (!body) return;
-    if (await action.run(() => api.replyToPlan(plan.id, { text: body }))) {
-      setText('');
-      setAnswers([]);
-    }
+    if (await action.run(() => api.replyToPlan(plan.id, { text: body }))) setUnsent({ answers: [], text: '' });
   }
 
+  // Whatever the user typed goes along with the command, never dropped.
   async function justDraft() {
-    if (await action.run(() => api.replyToPlan(plan.id, { justDraft: true, ...(text.trim() ? { text: text.trim() } : {}) }))) {
-      setText('');
+    const body = reply(false);
+    if (await action.run(() => api.replyToPlan(plan.id, { justDraft: true, ...(body ? { text: body } : {}) }))) {
+      setUnsent({ answers: [], text: '' });
     }
   }
 
-  const placeholder =
-    plan.status === 'drafted'
+  const placeholder = paused
+    ? 'Paused for quota: type now, send once it resumes…'
+    : plan.status === 'drafted'
       ? 'Ask for a structural change (split, merge, reorder, rewrite)…'
       : plan.status === 'failed'
         ? 'Reply to try the turn again…'
@@ -281,6 +324,7 @@ function Chat({ plan, repo }: { plan: Plan; repo: string }) {
           <div className="truncate font-bold">Planner · {planTitle(plan)}</div>
           <div className="text-xs text-mute">
             {tierLabel(plan.tier)} · read-only on {repo}
+            {plan.seedIssueNumber !== undefined && ` · from issue #${plan.seedIssueNumber}`}
           </div>
         </div>
         <span className="ml-auto">
@@ -293,6 +337,11 @@ function Chat({ plan, repo }: { plan: Plan; repo: string }) {
           <Message key={i} message={message} />
         ))}
         {plan.status === 'thinking' && <p className="blink text-sm text-mute">The Planner is working…</p>}
+        {paused && (
+          <p className="text-sm text-orange-300">
+            Paused: the Planner's Agent is near its quota limit. Planning waits rather than moving to a weaker model, and picks up by itself once quota frees.
+          </p>
+        )}
         <div ref={end} />
       </div>
 
@@ -310,7 +359,7 @@ function Chat({ plan, repo }: { plan: Plan; repo: string }) {
                     className={field}
                     value={answers[i] ?? ''}
                     placeholder={`Yes: ${q.recommended}`}
-                    onChange={(e) => setAnswers((a) => Object.assign([...a], { [i]: e.target.value }))}
+                    onChange={(e) => setUnsent({ answers: Object.assign([...answers], { [i]: e.target.value }) })}
                   />
                 </label>
               ))}
@@ -319,7 +368,7 @@ function Chat({ plan, repo }: { plan: Plan; repo: string }) {
           <textarea
             className={`${field} min-h-16`}
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => setUnsent({ text: e.target.value })}
             placeholder={placeholder}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) e.currentTarget.form?.requestSubmit();
@@ -328,7 +377,7 @@ function Chat({ plan, repo }: { plan: Plan; repo: string }) {
           <div className="flex items-center gap-2">
             <button
               className="rounded-md bg-blue-600 px-3 py-1.5 text-sm font-semibold hover:bg-blue-500 disabled:opacity-40"
-              disabled={action.busy || plan.status === 'thinking' || (!round && !text.trim())}
+              disabled={action.busy || plan.status === 'thinking' || paused || (!round && !text.trim())}
             >
               {round ? 'Send answers' : 'Send'}
             </button>
@@ -336,7 +385,7 @@ function Chat({ plan, repo }: { plan: Plan; repo: string }) {
               type="button"
               className={button}
               onClick={justDraft}
-              disabled={action.busy}
+              disabled={action.busy || paused}
               title="No more questions: the Planner drafts the whole Plan now"
             >
               Just draft it
@@ -378,35 +427,84 @@ function Message({ message }: { message: PlanMessage }) {
   );
 }
 
-// A text the user can fix directly; saved when it loses focus. A live update
-// replaces it only while it isn't being edited.
-function EditableText({ value, onSave, disabled, multiline, className, label }: {
+// A text the user can fix directly; saved when it loses focus. Until the save
+// succeeds the field stays marked unsaved (and reports it, so Approve waits); a
+// failed save keeps the user's text with the error. A live update replaces the
+// text only while it holds no unsaved edit.
+function EditableText({ value, onSave, onUnsavedChange, disabled, multiline, className, label }: {
   value: string;
-  onSave: (value: string) => void;
+  onSave: (value: string) => Promise<unknown>;
+  onUnsavedChange: (label: string, unsaved: boolean) => void;
   disabled: boolean;
   multiline?: boolean;
   className?: string;
   label: string;
 }) {
   const [text, setText] = useState(value);
-  const editing = useRef(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+  const unsaved = text !== value;
+  // The last server value this field showed: text still equal to it holds no edit.
+  const shown = useRef(value);
+
   useEffect(() => {
-    if (!editing.current) setText(value);
+    setText((current) => (current === shown.current ? value : current));
+    shown.current = value;
   }, [value]);
+
+  useEffect(() => {
+    onUnsavedChange(label, unsaved || saving);
+    if (!unsaved) setError(undefined);
+  }, [label, unsaved, saving, onUnsavedChange]);
+  useEffect(() => () => onUnsavedChange(label, false), [label, onUnsavedChange]);
+
+  async function save() {
+    if (!unsaved || saving) return;
+    if (!multiline && !text.trim()) {
+      setText(value); // a title can't be empty: put it back
+      return;
+    }
+    setSaving(true);
+    setError(undefined);
+    try {
+      await onSave(text);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const mark = error ? 'border-red-400' : unsaved ? 'border-amber-300/70' : '';
   const props = {
     'aria-label': label,
-    className: `${field} w-full ${className ?? ''}`,
+    'aria-invalid': error ? true : undefined,
+    className: `${field} w-full ${mark} ${className ?? ''}`,
     value: text,
     disabled,
-    onFocus: () => (editing.current = true),
-    onBlur: () => {
-      editing.current = false;
-      if (text !== value && (multiline || text.trim())) onSave(text);
-      else setText(value);
-    },
+    onBlur: () => void save(),
     onChange: (e: { target: { value: string } }) => setText(e.target.value),
   };
-  return multiline ? <textarea {...props} /> : <input {...props} />;
+  return (
+    <div className="grid gap-1">
+      {multiline ? <textarea {...props} /> : <input {...props} />}
+      {(unsaved || error) && (
+        <div className={`flex items-center gap-2 text-xs ${error ? 'text-red-300' : 'text-amber-300'}`} role={error ? 'alert' : undefined}>
+          {error ? `Not saved: ${error}` : saving ? 'Saving…' : 'Unsaved'}
+          {error && (
+            <button type="button" className="underline" onClick={() => void save()} disabled={disabled || saving}>
+              Retry
+            </button>
+          )}
+          {!saving && (
+            <button type="button" className="underline" onClick={() => setText(value)}>
+              Undo
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; ladder: ModelTier[]; onDiscarded: () => void }) {
@@ -414,6 +512,19 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
   const draft = plan.draft;
   const canEdit = editable(plan) && !action.busy;
   const edit = (change: EditPlanDraftRequest) => void action.run(() => api.editPlanDraft(plan.id, change));
+  const save = (change: EditPlanDraftRequest) => api.editPlanDraft(plan.id, change);
+  // Text fields holding an edit the server doesn't have yet. Approve waits for them,
+  // so it never publishes an older draft than the one on screen.
+  const [unsaved, setUnsaved] = useState<ReadonlySet<string>>(new Set());
+  const onUnsavedChange = useCallback((label: string, isUnsaved: boolean) => {
+    setUnsaved((current) => {
+      if (current.has(label) === isUnsaved) return current;
+      const next = new Set(current);
+      if (isUnsaved) next.add(label);
+      else next.delete(label);
+      return next;
+    });
+  }, []);
   const oneWay = draft?.tickets.filter((t) => t.door === 'one-way').length ?? 0;
   const indexOf = new Map(draft?.tickets.map((t, i) => [t.key, i + 1]));
 
@@ -443,8 +554,8 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
           <>
             <div className="grid gap-2 rounded-xl border border-line bg-panel p-4">
               <b className="text-sm">Spec</b>
-              <EditableText label="Spec title" value={draft.spec.title} disabled={!canEdit} className="font-semibold" onSave={(title) => edit({ spec: { title } })} />
-              <EditableText label="Spec body" value={draft.spec.body} disabled={!canEdit} multiline className="min-h-32 text-[13px]" onSave={(body) => edit({ spec: { body } })} />
+              <EditableText label="Spec title" value={draft.spec.title} disabled={!canEdit} className="font-semibold" onUnsavedChange={onUnsavedChange} onSave={(title) => save({ spec: { title } })} />
+              <EditableText label="Spec body" value={draft.spec.body} disabled={!canEdit} multiline className="min-h-32 text-[13px]" onUnsavedChange={onUnsavedChange} onSave={(body) => save({ spec: { body } })} />
             </div>
 
             <b className="text-sm">
@@ -457,7 +568,7 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
                   <li key={ticket.key} className="grid grid-cols-[24px_1fr] gap-x-2.5 gap-y-1.5 border-t border-line py-3 text-[13px]">
                     <span className="pt-1.5 text-dim">{i + 1}</span>
                     <div className="grid gap-1.5">
-                      <EditableText label={`Ticket ${i + 1} title`} value={ticket.title} disabled={!canEdit} className="font-semibold" onSave={(title) => edit({ ticket: { key: ticket.key, title } })} />
+                      <EditableText label={`Ticket ${i + 1} title`} value={ticket.title} disabled={!canEdit} className="font-semibold" onUnsavedChange={onUnsavedChange} onSave={(title) => save({ ticket: { key: ticket.key, title } })} />
                       <div className="flex flex-wrap items-center gap-2">
                         <select
                           aria-label={`Ticket ${i + 1} Model Tier`}
@@ -492,7 +603,7 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
                       <div className="text-xs text-mute">{ticket.tierReason || 'Model Tier set by you'}</div>
                       <details>
                         <summary className="cursor-pointer text-xs text-zinc-400">Ticket body</summary>
-                        <EditableText label={`Ticket ${i + 1} body`} value={ticket.body} disabled={!canEdit} multiline className="mt-1.5 min-h-28" onSave={(body) => edit({ ticket: { key: ticket.key, body } })} />
+                        <EditableText label={`Ticket ${i + 1} body`} value={ticket.body} disabled={!canEdit} multiline className="mt-1.5 min-h-28" onUnsavedChange={onUnsavedChange} onSave={(body) => save({ ticket: { key: ticket.key, body } })} />
                       </details>
                     </div>
                   </li>
@@ -525,9 +636,15 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
           <>
             <button
               className="rounded-md bg-green-600 px-3 py-1.5 text-sm font-semibold hover:bg-green-500 disabled:opacity-40"
-              disabled={action.busy || !draft || (plan.status !== 'drafted' && plan.status !== 'publishing')}
+              disabled={action.busy || !draft || unsaved.size > 0 || (plan.status !== 'drafted' && plan.status !== 'publishing')}
               onClick={() => void action.run(() => api.approvePlan(plan.id))}
-              title={plan.status === 'asking' ? 'Answer the open round or say "just draft it" first' : undefined}
+              title={
+                unsaved.size > 0
+                  ? 'Save or undo your edits to the draft first'
+                  : plan.status === 'asking'
+                    ? 'Answer the open round or say "just draft it" first'
+                    : undefined
+              }
             >
               {plan.status === 'publishing' ? 'Retry approval' : 'Approve plan'}
             </button>
@@ -536,6 +653,8 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
             </button>
             {action.error ? (
               <span role="alert" className="text-sm text-red-300">{action.error}</span>
+            ) : unsaved.size > 0 ? (
+              <span className="ml-auto text-xs text-amber-300">Unsaved edits: approve once they are saved or undone</span>
             ) : (
               draft && (
                 <span className="ml-auto text-xs text-mute">
