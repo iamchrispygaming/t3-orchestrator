@@ -7,7 +7,7 @@
 // failing at the top is a Handback, where the user can Retry or Take over.
 // Polling GitHub picks up external merges and model and door label edits.
 import { z } from 'zod';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import {
   escalationSettingsSchema,
   type Agent,
@@ -174,8 +174,15 @@ function failureNote(tier: ModelTier, outcome: RunOutcomeKind, reason: string, d
   ].join('\n\n');
 }
 
+const prSkill = readFileSync(new URL('./skills/pr/SKILL.md', import.meta.url), 'utf8');
+const codeReviewSkill = readFileSync(new URL('./skills/code-review/SKILL.md', import.meta.url), 'utf8');
+
 function runInstructions(ticket: StoredTicket, note: string | null): string {
-  const task = `# ${ticket.title}\n\n${ticket.body}`;
+  const task = [
+    `# ${ticket.title}\n\n${ticket.body}`,
+    'Return the PR body in prBody using the bundled pr skill below. Match the door and blast radius in the body to the structured result fields. The Orchestrator publishes the body.',
+    prSkill,
+  ].join('\n\n');
   if (note === null) return task;
   return `${task}\n\n## Why the previous Run failed\n\n${note}\n\nYou start fresh from the latest default branch. Don't repeat that failure.`;
 }
@@ -1291,10 +1298,14 @@ export class Engine {
           if (signal.aborted || this.quota.nearLimit(tier.agent) || store.getTicket(id)!.state !== 'reviewing') return;
           reviewId = store.startReview(id, tier, clock.now());
           this.emit(id);
+          const instructions = [
+            `# ${ticket.title}\n\n${ticket.body}`,
+            `Review PR #${prNumber} at ${head} using the bundled code-review skill below. The fixed point is ${base} and the Ticket above is the spec source.`,
+            'Use the read-only tools and patch available to you. Perform both review passes yourself if sub-agents are unavailable. Report your verdict, findings and door call using the result schema.',
+            codeReviewSkill,
+          ].join('\n\n');
           return this.runAgent(
-            'review', id, tier, folders, reviewOutcomeSchema,
-            `# ${ticket.title}\n\n${ticket.body}\n\nReview PR #${prNumber} at ${head}. Compare ${base}..${head} against the Ticket and repository standards. Report your verdict, findings and door call using the result schema.`,
-            runTimeLimitMinutes, signal, base,
+            'review', id, tier, folders, reviewOutcomeSchema, instructions, runTimeLimitMinutes, signal, base,
           );
         });
       } catch (error) {

@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createServer, type Server } from '../src/server/server.ts';
@@ -13,6 +13,11 @@ import { createTestFolder } from './support/test-folder.ts';
 
 const tier: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
 const minutes = (n: number) => n * 60_000;
+const prBody = [
+  '## Summary\n\nAdds hello.txt.',
+  '## Evidence\n\n- Before: no greeting file.\n- After: hello.txt contains a greeting.',
+  '## Merge Danger\n\n**Door:** two-way\n\n**Blast Radius:** greeting',
+].join('\n\n');
 
 describe('a hand-made Two-way Ticket on the fake Agent', () => {
   let root: string;
@@ -132,7 +137,7 @@ describe('a hand-made Two-way Ticket on the fake Agent', () => {
       commitFile(req.cwd, 'hello.txt', 'hello\n', 'Add hello.txt');
       seenByAgent.push({ branches: github.branches('acme', 'widgets'), pulls: github.pulls('acme', 'widgets').length });
       clock.advance(minutes(5));
-      return done({ prBody: '## Summary\n\nAdds hello.txt.' });
+      return done({ prBody });
     });
     agent.script('review', () => {
       clock.advance(minutes(2));
@@ -156,6 +161,24 @@ describe('a hand-made Two-way Ticket on the fake Agent', () => {
     await events.close();
     return { api, ticket, states, seenByAgent };
   }
+
+  it('gives the Run the bundled pr skill and publishes the Agent’s PR body', async () => {
+    await runToMerged();
+
+    const run = agent.calls.find((call) => call.mode === 'run');
+    const skill = readFileSync(new URL('../src/server/skills/pr/SKILL.md', import.meta.url), 'utf8');
+    expect(run?.instructions).toContain(skill);
+    expect(run?.instructions).toContain('Return the PR body in prBody');
+    expect(github.pulls('acme', 'widgets')[0]?.body).toBe(`${prBody}\n\nCloses #7`);
+  });
+
+  it('gives the other Agent the bundled code-review skill', async () => {
+    await runToMerged();
+
+    const review = agent.calls.find((call) => call.mode === 'review');
+    const skill = readFileSync(new URL('../src/server/skills/code-review/SKILL.md', import.meta.url), 'utf8');
+    expect(review?.instructions).toContain(skill);
+  });
 
   it('goes Ready, Running, Reviewing, Merged over SSE, ending in one squash-merged PR that closes the issue', async () => {
     const { states, seenByAgent } = await runToMerged();
