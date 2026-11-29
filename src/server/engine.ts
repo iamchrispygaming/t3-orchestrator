@@ -700,8 +700,14 @@ export class Engine {
     return this.settings();
   }
 
+  // A reading seen during a Run, Review or Planner turn.
   recordQuota(event: Extract<RunEvent, { type: 'rate-limit' }>): void {
-    this.quota.record(event);
+    this.quota.record(event, 'turn');
+  }
+
+  // A periodic account quota reading (startup and the minute refresh).
+  recordAccountQuota(event: Extract<RunEvent, { type: 'rate-limit' }>): void {
+    this.quota.record(event, 'account');
   }
 
   nearQuotaLimit(agent: Agent): boolean {
@@ -720,7 +726,7 @@ export class Engine {
   start(initialQuota?: Extract<RunEvent, { type: 'rate-limit' }>): void {
     const { store, clock } = this.deps;
     store.recoverInterruptedRuns(clock.now());
-    if (initialQuota) this.recordQuota(initialQuota);
+    if (initialQuota) this.recordAccountQuota(initialQuota);
     this.quota.start();
     for (const ticket of store.reviewingTickets()) {
       const context = ticket.reviewContext ?? this.legacyReviewContext(ticket);

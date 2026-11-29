@@ -14,6 +14,9 @@ export type QuotaReading = Omit<Extract<RunEvent, { type: 'rate-limit' }>, 'type
   backoff?: QuotaBackoff;
 };
 
+// Where a reading came from: a Run, Review or Planner turn, or the account quota refresh.
+export type QuotaSource = 'turn' | 'account';
+
 // A near-limit or rejected reading without a reset time holds for one rolling
 // usage window, the longest the subscriptions' short window lasts.
 export const HOLD_WITHOUT_RESET_MS = 5 * 3_600_000;
@@ -47,11 +50,19 @@ export class Quota {
     this.timers.clear();
   }
 
-  record(event: Extract<RunEvent, { type: 'rate-limit' }>): void {
+  // `turn`: seen during a Run, Review or Planner turn. `account`: a periodic account
+  // quota reading (startup and the minute refresh), which no Agent call stands behind.
+  record(event: Extract<RunEvent, { type: 'rate-limit' }>, source: QuotaSource): void {
     const { type: _type, agent, ...reading } = event;
-    // Only a rejection moves the backoff; any other reading (a Run's, an account refresh)
-    // keeps it and its streak, so it can lengthen a hold but never cut one short.
-    const backoff = reading.status === 'rejected' ? this.nextBackoff(agent) : this.store.getQuotaReading(agent)?.backoff;
+    // An account reading of `rejected` holds only until a reset still ahead; one whose
+    // reset is missing or past is stale, so the next turn after the backoff may try.
+    if (source === 'account' && reading.status === 'rejected' &&
+        !(reading.resetsAt && Date.parse(reading.resetsAt) > this.clock.now().getTime())) return;
+    // Only a turn's rejection starts or doubles the backoff; any other reading keeps it
+    // and its streak, so it can lengthen a hold but never cut one short.
+    const backoff = source === 'turn' && reading.status === 'rejected'
+      ? this.nextBackoff(agent)
+      : this.store.getQuotaReading(agent)?.backoff;
     const wasLimited = this.nearLimit(agent);
     this.store.setQuotaReading(agent, { ...reading, seenAt: this.clock.now().toISOString(), ...(backoff && { backoff }) });
     this.arm(agent);
@@ -74,7 +85,7 @@ export class Quota {
     return freesAt !== undefined && this.clock.now().getTime() < freesAt;
   }
 
-  // A rejection inside the current backoff (parallel calls, an account refresh) keeps it;
+  // A turn's rejection inside the current backoff (parallel calls) keeps it;
   // the first one after it ends starts the next, twice as long.
   private nextBackoff(agent: Agent): QuotaBackoff {
     const now = this.clock.now().getTime();

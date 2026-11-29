@@ -288,6 +288,39 @@ describe('usage, Cost and quota', () => {
     expect(started).toEqual([[1, codexSolLow], [1, codexSolLow]]);
   });
 
+  it('gives the Agent one try per backoff window while a stale account refresh keeps reporting rejected', async () => {
+    // Every Run is rejected for real with a reset already past, twice, then succeeds; the
+    // account refresh reports a full window whose reset is long past, every minute.
+    const past = () => [rateLimit('codex', 'rejected', new Date(clock.now().getTime() - minutes(1)))];
+    runEvents.set(1, [past(), past()]);
+    await stop();
+    const stale = new Date(clock.now().getTime() - hours(1)).toISOString();
+    accountQuota = () => ({ type: 'rate-limit', agent: 'codex', status: 'rejected', resetsAt: stale, utilization: 1 });
+    await start();
+    const repo = await addRepo();
+    const paused = next(1, 'paused');
+    const { ticket, merged } = await register(repo.id, 1, codexSolLow);
+    await paused;
+
+    for (const window of [5, 10]) {
+      const runs = started.length;
+      for (let minute = 1; minute < window; minute++) {
+        clock.advance(minutes(1)); // a stale refresh lands each minute
+        await delay(20);
+      }
+      await delay(100);
+      expect((await api.getTicket(ticket.id)).state).toBe('paused');
+      expect(started).toHaveLength(runs);
+      const rejected = next(1, 'paused');
+      clock.advance(minutes(1));
+      await until(async () => started.length > runs);
+      expect(started).toHaveLength(runs + 1);
+      if (window === 5) await rejected;
+    }
+    await merged;
+    expect((await api.getTicket(ticket.id)).runs.map((r) => r.outcome)).toEqual(['quota-hit', 'quota-hit', 'done']);
+  });
+
   it('holds a Review its quota rejected for at least 5 minutes, doubling, when the reset is already past', async () => {
     const repo = await addRepo();
     const reviewer = codexSolLow.agent;

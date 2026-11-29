@@ -109,7 +109,7 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
       if (quotaStop.signal.aborted) return;
       cancelQuotaRefresh = clock.setTimer(60_000, () => {
         quotaRefresh = readAgentQuota(quotaStop.signal).then((reading) => {
-          if (reading && !quotaStop.signal.aborted) engine.recordQuota(reading);
+          if (reading && !quotaStop.signal.aborted) engine.recordAccountQuota(reading);
         }).catch(() => {}).finally(schedule);
       });
     };
