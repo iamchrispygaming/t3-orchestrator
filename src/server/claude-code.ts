@@ -242,22 +242,31 @@ export function buildClaudeEnv(
   return { ...env, ...set };
 }
 
-// Only the Orchestrator pushes and talks to GitHub. `git * push *` catches `git -C dir push`.
-const NEVER = ['Bash(git push)', 'Bash(git push *)', 'Bash(git * push)', 'Bash(git * push *)', 'Bash(gh)', 'Bash(gh *)'];
-// These commands can update the shared config behind a linked worktree.
+function denyGitCommand(command: string): string[] {
+  // Global options start with a dash. Anchor on it so arguments to a plain
+  // command do not look like subcommands (for example, a commit message).
+  return ['git', 'git.exe'].flatMap((git) => [
+    `Bash(${git} ${command})`,
+    `Bash(${git} ${command} *)`,
+    `Bash(${git} -* ${command})`,
+    `Bash(${git} -* ${command} *)`,
+  ]);
+}
+
+// Only the Orchestrator pushes and talks to GitHub.
+const NEVER = [...denyGitCommand('push'), 'Bash(gh)', 'Bash(gh *)'];
+// Branch creation can set tracking even without flags, and branch rename, copy and
+// deletion can change whole config sections. Runs commit on the assigned branch.
 const SHARED_GIT_CONFIG_DENY = [
-  ...['config', 'remote', 'init', 'maintenance'].flatMap((command) => [
-    `Bash(git ${command})`,
-    `Bash(git ${command} *)`,
-    `Bash(git * ${command})`,
-    `Bash(git * ${command} *)`,
+  ...[
+    'config', 'remote', 'init', 'maintenance', 'branch', 'checkout', 'switch',
+    'stash branch', 'fetch', 'pull', 'submodule', 'worktree', 'sparse-checkout',
+    'refs', 'clone', 'for-each-repo', 'lfs', 'svn', 'p4', 'gui', 'citool', 'scalar',
+  ].flatMap(denyGitCommand),
+  ...['git-lfs', 'git-svn', 'git-p4', 'git-gui', 'git-citool', 'scalar'].flatMap((command) => [
+    `Bash(${command} *)`,
+    `Bash(${command}.exe *)`,
   ]),
-  'Bash(git *--set-upstream*)',
-  'Bash(git *--unset-upstream*)',
-  'Bash(git *branch* -u *)',
-  'Bash(git *submodule* init*)',
-  'Bash(git *submodule* sync*)',
-  'Bash(git *submodule* --init*)',
 ];
 
 // Edits outside the worktree already need a prompt under acceptEdits, and prompts are off.
@@ -352,7 +361,8 @@ const HOUSE_RULES: Record<RunMode, string> = {
   run:
     'You are working one Ticket unattended for the T3 Orchestrator, in a git worktree on the Ticket branch. ' +
     'Commit your work on the current branch. Never push and never use gh: the Orchestrator pushes and opens the PR. ' +
-    'Leave Git configuration to the Orchestrator. Only write inside this worktree; use $TEMP for scratch files. Nobody will answer questions. ' +
+    'Leave branch management and Git configuration to the Orchestrator. Use git restore when you need to restore files. ' +
+    'Only write inside this worktree; use $TEMP for scratch files. Nobody will answer questions. ' +
     'If you cannot finish without a permission you lack, say so with status "needs-permission".',
   review:
     'You are reviewing a pull request unattended for the T3 Orchestrator. You are read-only: ' +

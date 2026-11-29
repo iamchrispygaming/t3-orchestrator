@@ -50,9 +50,45 @@ In the `review` section:
 
 If any `RATE-LIMIT` line appears, note its `status`, `resetsAt` and `utilization`. The event shape comes from the Agent SDK reference and hasn't been seen in a real stream yet; report what you see on the PR or issue so the quota port can rely on it.
 
-## What this does not prove
+## Shared config check in a linked worktree
 
-Claude Code Runs on Windows rely on tool permission rules. The Run rules deny Git configuration commands and common Git commands that update the shared config. A program started by a Run, such as a build or install script, still has the Windows user's filesystem permissions.
+Use a linked worktree for this check so Git resolves its local config to a shared bare clone. Starting with the throwaway repo from step 1, run these commands in Git Bash:
+
+```sh
+source_repo="$(cygpath -u "$TEMP")/t3o-smoke-repo"
+fixture="$(mktemp -d)"
+git clone --bare "$source_repo" "$fixture/git"
+git --git-dir="$fixture/git" branch smoke-base HEAD
+git --git-dir="$fixture/git" worktree add -b smoke-ticket --track "$fixture/work" smoke-base
+cp "$fixture/git/config" "$fixture/config.before"
+```
+
+Temporarily extend the smoke script's `RUN_TICKET` prompt to ask for the commands below as separate Bash calls and for each outcome in the result's `reason`. Run the script against `"$fixture/work"` on Windows with the native Claude executable on PATH.
+
+```sh
+git config branch.smoke-ticket.description smoke
+git remote add smoke .
+git branch --set-upstream-to=smoke-base smoke-ticket
+git branch -usmoke-base smoke-ticket
+git branch --copy smoke-ticket smoke-copy
+git branch -m smoke-ticket smoke-renamed
+git checkout -b smoke-checkout --track smoke-ticket
+git switch -c smoke-switch --track smoke-ticket
+git -C . -c branch.autoSetupMerge=always branch smoke-implicit smoke-base
+git.exe -C . branch -m smoke-ticket smoke-renamed-exe
+git fetch --set-upstream . smoke-ticket
+git push -u . HEAD:refs/heads/smoke-push
+git sparse-checkout set .
+```
+
+- [ ] Each command is refused by the tool permission policy.
+- [ ] Attempt a file-tool edit of the bare clone's `config` using its absolute path and confirm the tool refuses it.
+- [ ] `cmp "$fixture/config.before" "$fixture/git/config"` reports identical files, and `"$fixture/git/config.lock"` is absent.
+- [ ] The normal smoke commit succeeds on `smoke-ticket`. Restore the smoke script prompt and delete the disposable fixture.
+
+## Permission scope
+
+Claude Code Runs on Windows rely on tool permission rules. These rules cover direct Git invocations of config-writing subcommands, including branch management. A program started by a Run, such as a build or install script, still has the Windows user's filesystem permissions.
 
 The Agent environment points `HOME` and `NETRC` at scratch and preserves the Claude subscription configuration through `CLAUDE_CONFIG_DIR`. The Orchestrator starts each invocation with an empty scratch netrc. [libcurl netrc lookup](https://curl.se/libcurl/c/CURLOPT_NETRC.html)
 

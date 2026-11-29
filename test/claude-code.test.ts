@@ -394,7 +394,7 @@ describe('buildClaudeArgs: how claude -p is started', () => {
     const rules = permissions(args);
     expect(rules.allow).toContain('Bash');
     expect(rules.deny).toEqual(
-      expect.arrayContaining(['Bash(git push)', 'Bash(git push *)', 'Bash(git * push *)', 'Bash(gh)', 'Bash(gh *)']),
+      expect.arrayContaining(['Bash(git push)', 'Bash(git push *)', 'Bash(git -* push *)', 'Bash(gh)', 'Bash(gh *)']),
     );
   });
 
@@ -439,10 +439,62 @@ describe('buildClaudeArgs: how claude -p is started', () => {
       'Edit(//data/t3o/repos/o/r/git/config)',
       'Edit(//data/t3o/repos/o/r/git/config.lock)',
       'Bash(git config *)',
-      'Bash(git * config *)',
+      'Bash(git -* config *)',
       'Bash(git remote *)',
     ]));
     expect(rules.deny).not.toContain('Bash(git commit *)');
+  });
+
+  it('denies branch commands that can create, move or delete tracking configuration', () => {
+    const rules = permissions(buildClaudeArgs(req('run')));
+    expect(rules.deny).toEqual(expect.arrayContaining([
+      'Bash(git branch)',
+      'Bash(git branch *)',
+      'Bash(git -* branch)',
+      'Bash(git -* branch *)',
+      'Bash(git checkout *)',
+      'Bash(git -* checkout *)',
+      'Bash(git switch *)',
+      'Bash(git -* switch *)',
+      'Bash(git stash branch *)',
+    ]));
+  });
+
+  it('denies the Git commands that configure remotes, submodules and repository formats', () => {
+    const rules = permissions(buildClaudeArgs(req('run')));
+    expect(rules.deny).toEqual(expect.arrayContaining([
+      'Bash(git fetch *)',
+      'Bash(git pull *)',
+      'Bash(git submodule *)',
+      'Bash(git worktree *)',
+      'Bash(git sparse-checkout *)',
+      'Bash(git refs *)',
+      'Bash(git clone *)',
+      'Bash(git lfs *)',
+      'Bash(git svn *)',
+      'Bash(git p4 *)',
+      'Bash(git gui *)',
+      'Bash(git citool *)',
+      'Bash(git scalar *)',
+      'Bash(scalar *)',
+    ]));
+  });
+
+  it('also denies config writers and pushes under the Windows executable names', () => {
+    const rules = permissions(buildClaudeArgs(req('run')));
+    expect(rules.deny).toEqual(expect.arrayContaining([
+      'Bash(git.exe branch *)',
+      'Bash(git.exe -* checkout *)',
+      'Bash(git.exe -* push *)',
+      'Bash(git-lfs.exe *)',
+      'Bash(scalar.exe *)',
+    ]));
+  });
+
+  it('limits prefixed branch rules to Git global options so ordinary commit messages can mention branches', () => {
+    const rules = permissions(buildClaudeArgs(req('run')));
+    expect(rules.deny).toContain('Bash(git -* branch *)');
+    expect(rules.deny).not.toContain('Bash(git * branch *)');
   });
 
   it('denies the obvious shell writes outside the worktree', () => {
