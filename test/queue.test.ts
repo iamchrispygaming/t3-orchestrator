@@ -273,12 +273,15 @@ describe('blockers, queue order and per-Agent parallel slots', () => {
     expect(await stateNow(14)).toBe('ready');
 
     // A freed slot goes to the next queued Ticket of that Agent.
-    await finish(3);
+    open.get(3)!.release();
+    await reached(3, 'reviewing'); // Its Review waits for a Claude slot.
     await until(() => open.has(14));
 
     const running = { claude: 0, codex: 0 };
     for (const gate of open.values()) running[gate.agent as 'claude' | 'codex']++;
     expect(running).toEqual({ claude: 3, codex: 2 });
+    open.get(1)!.release();
+    await reached(3, 'merged');
   });
 
   it('keeps the parallel limit setting across a restart', async () => {
@@ -319,9 +322,12 @@ describe('blockers, queue order and per-Agent parallel slots', () => {
     expect(Date.parse(older.approvedAt)).toBeLessThan(Date.parse(newer.approvedAt));
 
     // 3 becomes Ready after 21 did, but its Plan is older, so it still goes first.
-    await finish(2);
+    await until(() => open.has(2));
+    open.get(2)!.release();
+    await reached(2, 'reviewing');
+    await finish(1); // Frees a Claude slot for 2's Review.
     await reached(3, 'ready');
-    for (const issue of [1, 13, 12, 3, 21]) await finish(issue);
+    for (const issue of [13, 12, 3, 21]) await finish(issue);
 
     expect(started.filter((n) => n !== 2)).toEqual([1, 13, 12, 3, 21]);
   });
