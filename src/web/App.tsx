@@ -1,5 +1,5 @@
 // The dashboard shell: nav rail with the Needs-you count, the page, and the
-// Ticket drawer. Routes live in the URL hash (#/tickets, #/tickets/12, ...).
+// Ticket drawer. Routes live in the URL hash (#/tickets, #/tickets/12, #/planner/3, #/planner/new, ...).
 // Closing the tab stops nothing: the server owns all work.
 import { useCallback, useEffect, useState } from 'react';
 import { Icon, type IconName } from './icons.tsx';
@@ -8,24 +8,26 @@ import { api, useLive } from './live.ts';
 import { TicketDrawer } from './TicketDrawer.tsx';
 import { TicketsPage } from './TicketsPage.tsx';
 import { ConfigurationPage } from './ConfigurationPage.tsx';
+import { PlannerPage, type PlannerRoute } from './PlannerPage.tsx';
 import { AGENT_NAMES, needsYou } from './tickets.ts';
 
 const PAGES = [
   { id: 'home', label: 'Home', icon: 'home', comesWith: '#47' },
   { id: 'tickets', label: 'Tickets', icon: 'ticket' },
   { id: 'agents', label: 'Agents', icon: 'bot' },
-  { id: 'planner', label: 'Planner', icon: 'chat', comesWith: '#49' },
+  { id: 'planner', label: 'Planner', icon: 'chat' },
   { id: 'activity', label: 'Activity', icon: 'pulse', comesWith: '#47' },
   { id: 'settings', label: 'Settings', icon: 'gear' },
 ] as const satisfies readonly { id: string; label: string; icon: IconName; comesWith?: string }[];
 
 type PageId = (typeof PAGES)[number]['id'];
-type Route = { page: PageId; ticketId: number | null };
+type Route = { page: PageId; ticketId: number | null; plan: PlannerRoute };
 
 function parseRoute(hash: string): Route {
   const [, page, id] = hash.split('/');
   const known = PAGES.find((p) => p.id === page);
-  return { page: known?.id ?? 'tickets', ticketId: known?.id === 'tickets' && id ? Number(id) : null };
+  const plan: PlannerRoute = known?.id !== 'planner' || !id ? null : id === 'new' ? 'new' : Number(id);
+  return { page: known?.id ?? 'tickets', ticketId: known?.id === 'tickets' && id ? Number(id) : null, plan };
 }
 
 function useRoute(): [Route, (hash: string) => void] {
@@ -102,6 +104,12 @@ export function App() {
         <h1 className="text-lg font-bold">{page.label}</h1>
         {needsYouCount > 0 && <span className="text-sm text-red-400">{needsYouCount} need you</span>}
         <div className="ml-auto flex items-center gap-4">
+          <a
+            href="#/planner/new"
+            className="flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-sm font-bold text-zinc-900 hover:bg-amber-300"
+          >
+            + New idea
+          </a>
           {disconnected.map((agent) => (
             <span
               key={agent}
@@ -118,8 +126,10 @@ export function App() {
         </div>
       </header>
 
-      <main className="overflow-auto px-6 pt-6.5 pb-20">
-        {page.id === 'tickets' ? (
+      <main className={page.id === 'planner' ? 'min-h-0 overflow-hidden' : 'overflow-auto px-6 pt-6.5 pb-20'}>
+        {page.id === 'planner' ? (
+          <PlannerPage plans={live.plans} loaded={live.connected} route={route.plan} go={go} />
+        ) : page.id === 'tickets' ? (
           <TicketsPage
             tickets={live.tickets}
             output={live.output}
