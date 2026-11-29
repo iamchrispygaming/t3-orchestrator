@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { RunRequest, Usage } from '../src/server/agent-runner.ts';
+import type { RunEvent, RunRequest, Usage } from '../src/server/agent-runner.ts';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { ModelTier, TicketState } from '../src/shared/api.ts';
 import { createApiClient, type ApiClient, type EventStream } from '../src/web/api.ts';
@@ -41,6 +41,8 @@ describe('usage, Cost and quota', () => {
   // The usage each Run and Review reports, by issue number.
   let runUsage: Map<number, Usage>;
   let reviewUsage: Map<number, Usage>;
+  // The account quota refresh's reading (every minute), when a test turns it on.
+  let accountQuota: (() => Extract<RunEvent, { type: 'rate-limit' }> | undefined) | undefined;
 
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), 't3o-test-'));
@@ -58,6 +60,7 @@ describe('usage, Cost and quota', () => {
     started = [];
     runUsage = new Map();
     reviewUsage = new Map();
+    accountQuota = undefined;
 
     agent.otherwise('run', (req: RunRequest) => {
       const issue = Number(basename(req.cwd));
@@ -88,6 +91,7 @@ describe('usage, Cost and quota', () => {
       clock,
       notifier: new FakeNotifier(),
       log: () => {},
+      ...(accountQuota && { readAgentQuota: () => Promise.resolve(accountQuota!()) }),
     });
     api = createApiClient((path, init) => Promise.resolve(server.app.request(path, init)));
     events = await api.events();
@@ -258,6 +262,30 @@ describe('usage, Cost and quota', () => {
     clock.advance(minutes(20));
     await merged;
     expect((await api.getTicket(ticket.id)).runs.map((r) => r.outcome)).toEqual(['quota-hit', 'quota-hit', 'quota-hit', 'done']);
+  });
+
+  it("keeps a rejection's backoff when the account quota refresh reports quota allowed mid-backoff", async () => {
+    // Codex rejects the Run (no reset time) while its account refresh keeps saying `allowed`.
+    runEvents.set(1, [[rateLimit('codex', 'rejected')]]);
+    await stop();
+    accountQuota = () => ({ type: 'rate-limit', agent: 'codex', status: 'allowed', utilization: 0.1 });
+    await start();
+    const repo = await addRepo();
+    const paused = next(1, 'paused');
+    const { ticket, merged } = await register(repo.id, 1, codexSolLow);
+    await paused;
+
+    for (let minute = 1; minute < 5; minute++) {
+      clock.advance(minutes(1)); // a refresh lands each minute
+      await delay(100);
+      expect((await api.getTicket(ticket.id)).state).toBe('paused');
+      expect(started).toHaveLength(1);
+    }
+    const running = next(1, 'running');
+    clock.advance(minutes(1));
+    await running;
+    await merged;
+    expect(started).toEqual([[1, codexSolLow], [1, codexSolLow]]);
   });
 
   it('holds a Review its quota rejected for at least 5 minutes, doubling, when the reset is already past', async () => {

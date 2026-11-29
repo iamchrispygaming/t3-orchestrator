@@ -6,8 +6,8 @@ import type { RunEvent } from './agent-runner.ts';
 import type { Clock } from './clock.ts';
 import type { Store } from './store.ts';
 
-// `backoff` is the rejection streak behind a rejected reading and the earliest time
-// it frees, whatever reset time the reading reports.
+// `backoff` is the rejection streak and the earliest time the last rejection frees,
+// whatever reset time this or any later reading reports. Later readings carry it on.
 export type QuotaBackoff = { streak: number; until: string };
 export type QuotaReading = Omit<Extract<RunEvent, { type: 'rate-limit' }>, 'type' | 'agent'> & {
   seenAt: string;
@@ -49,7 +49,9 @@ export class Quota {
 
   record(event: Extract<RunEvent, { type: 'rate-limit' }>): void {
     const { type: _type, agent, ...reading } = event;
-    const backoff = reading.status === 'rejected' ? this.nextBackoff(agent) : undefined;
+    // Only a rejection moves the backoff; any other reading (a Run's, an account refresh)
+    // keeps it and its streak, so it can lengthen a hold but never cut one short.
+    const backoff = reading.status === 'rejected' ? this.nextBackoff(agent) : this.store.getQuotaReading(agent)?.backoff;
     const wasLimited = this.nearLimit(agent);
     this.store.setQuotaReading(agent, { ...reading, seenAt: this.clock.now().toISOString(), ...(backoff && { backoff }) });
     this.arm(agent);
@@ -65,8 +67,8 @@ export class Quota {
     this.store.setQuotaReading(agent, { ...reading, backoff: { ...reading.backoff, streak: 0 } });
   }
 
-  // Near limit until the reading's reset time (or the fallback hold, and for a
-  // rejection its backoff) passes, or an `allowed` reading replaces it.
+  // Near limit until the last rejection's backoff and the reading's reset time (or the
+  // fallback hold) both pass; an `allowed` reading ends the latter, never the former.
   nearLimit(agent: Agent): boolean {
     const freesAt = this.freesAt(agent);
     return freesAt !== undefined && this.clock.now().getTime() < freesAt;
@@ -85,9 +87,11 @@ export class Quota {
 
   private freesAt(agent: Agent): number | undefined {
     const reading = this.store.getQuotaReading(agent);
-    if (!reading || reading.status === 'allowed') return undefined;
+    if (!reading) return undefined;
+    const backoff = reading.backoff ? Date.parse(reading.backoff.until) : undefined;
+    if (reading.status === 'allowed') return backoff;
     const reset = reading.resetsAt ? Date.parse(reading.resetsAt) : Date.parse(reading.seenAt) + HOLD_WITHOUT_RESET_MS;
-    return reading.backoff ? Math.max(reset, Date.parse(reading.backoff.until)) : reset;
+    return backoff === undefined ? reset : Math.max(reset, backoff);
   }
 
   private arm(agent: Agent): void {
