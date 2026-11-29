@@ -30,6 +30,7 @@ export function startOrchestrator({ open }: { open: boolean }): void {
     github: unwiredGitHub,
     agentRunner: unwiredAgentRunner,
     webRoot: WEB_ROOT,
+    port,
   });
   const http = serve({ fetch: server.app.fetch, hostname: '127.0.0.1', port }, () => {
     console.log(`T3 Orchestrator is running at ${url}  (Ctrl+C stops it)`);
