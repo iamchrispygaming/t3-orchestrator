@@ -33,13 +33,16 @@ import {
   type RunEvent,
   type RunMode,
   type RunOutcome,
+  type Usage,
 } from './agent-runner.ts';
 import type { Clock } from './clock.ts';
 import { deleteRunLogs } from './data-folder.ts';
 import type { FailedJob, GitHub, IssueRef, NewIssue } from './github.ts';
-import { DEFAULT_ESCALATION_SETTINGS, nextTier, tierLabel } from './ladder.ts';
+import { DEFAULT_ESCALATION_SETTINGS, nextTier, nextTierOf, otherAgent, tierLabel } from './ladder.ts';
 import type { Notifier } from './notifier.ts';
+import { Quota } from './quota.ts';
 import type { Store, StoredTicket } from './store.ts';
+import { priced } from './usage.ts';
 import { BranchMoved, RepoWorkspace, type TicketFolders } from './workspace.ts';
 
 // Live output kept in memory per Ticket; older lines drop off.
@@ -66,20 +69,23 @@ export type EngineDeps = {
 
 type Call = 'one-way' | 'two-way' | 'unclear';
 
-// How the Agent's side of a Run ended.
-type AgentEnd<T> =
+// How the Agent's side of a Run ended, with the usage it reported, if any.
+type AgentEnd<T> = (
   | { kind: 'result'; result: T }
   | { kind: 'crashed'; message: string }
   | { kind: 'timed-out' }
   | { kind: 'quota-hit' }
-  | { kind: 'stopped' }; // the server is stopping
+  | { kind: 'stopped' } // the server is stopping
+) & { usage?: Usage };
 
 // How a whole Run ended, once commits and CI are checked.
 type RunEnd =
   | { kind: 'succeeded'; run: RunOutcome; prNumber: number }
   | { kind: 'failed'; outcome: RunOutcomeKind; reason: string }
-  | { kind: 'not-a-failure' } // quota hit, Orchestrator or GitHub error: no Model Tier used up
+  | { kind: 'not-a-failure' } // Orchestrator or GitHub error: no Model Tier used up
+  | { kind: 'quota-hit' }
   | { kind: 'handback'; reason: string } // stopped for the user, no Model Tier used up
+  | { kind: 'requeue' } // quota changed before the Agent started: Routing decides again
   | { kind: 'stopped' };
 
 // Any one-way call wins; an unclear call counts as one-way.
@@ -98,7 +104,13 @@ export function branchName(issueNumber: number, title: string): string {
   return `t3o/${issueNumber}-${slug || 'issue'}`;
 }
 
-function publicTicket({ body: _body, publishedHead: _head, ...ticket }: StoredTicket): Ticket {
+function publicTicket({
+  body: _body,
+  publishedHead: _head,
+  pausedFrom: _pausedFrom,
+  quotaHold: _quotaHold,
+  ...ticket
+}: StoredTicket): Ticket {
   return ticket;
 }
 
@@ -138,9 +150,11 @@ export class Engine {
   private slotsInUse: Record<Agent, number> = { claude: 0, codex: 0 };
   private repoLocks = new Map<string, Promise<void>>();
   private deps: EngineDeps;
+  private quota: Quota;
 
   constructor(deps: EngineDeps) {
     this.deps = deps;
+    this.quota = new Quota(deps.store, deps.clock, () => this.quotaFreed());
   }
 
   subscribe(listener: (ticket: Ticket) => void): () => void {
@@ -225,6 +239,20 @@ export class Engine {
       await deleteRunLogs(dataFolder, store.listRunIds(id));
       store.markTargetRepoRemoved(id, clock.now());
     });
+  }
+
+  // The user's override: a Paused Ticket returns to its previous state and its next
+  // Run starts at its own Model Tier whatever the quota readings say.
+  resumeTicket(id: number): Ticket {
+    const { store } = this.deps;
+    const ticket = store.getTicket(id);
+    if (!ticket) throw new NotFound(`no Ticket ${id}`);
+    if (ticket.state !== 'paused') throw new Refused(`Ticket ${id} is not Paused`);
+    const quotaHold = ticket.quotaHold === 'same-tier' ? 'override-same-tier' : 'override';
+    store.updateTicket(id, { state: ticket.pausedFrom ?? 'ready', pausedFrom: null, quotaHold });
+    this.emit(id);
+    this.schedule();
+    return publicTicket(store.getTicket(id)!);
   }
 
   ticket(id: number): Ticket | undefined {
@@ -360,9 +388,16 @@ export class Engine {
     return this.settings();
   }
 
+  // At startup: arms the quota timers and resumes Tickets whose quota freed while the server was down.
+  start(): void {
+    this.quota.start();
+    this.quotaFreed();
+  }
+
   // Stops in-flight Runs and waits for them to wind down.
   async stop(): Promise<void> {
     this.stopping.abort();
+    this.quota.stop();
     while (this.inFlight.size > 0) await Promise.allSettled([...this.inFlight]);
   }
 
@@ -405,12 +440,44 @@ export class Engine {
     const { store } = this.deps;
     const limits = store.parallelLimits();
     for (const ticket of store.readyQueue()) {
-      const agent = ticket.tier.agent;
+      const tier = this.route(ticket);
+      if (!tier) {
+        store.updateTicket(ticket.id, { pausedFrom: 'ready' });
+        this.setState(ticket.id, 'paused');
+        continue;
+      }
+      const agent = tier.agent;
       if (this.slotsInUse[agent] >= limits[agent]) continue;
       this.slotsInUse[agent]++;
+      if (tierLabel(tier) !== tierLabel(ticket.tier)) store.updateTicket(ticket.id, { tier });
       this.setState(ticket.id, 'running');
       this.track(this.work(ticket.id));
     }
+  }
+
+  // Routing at run time: the Ticket's own Model Tier, unless its Agent is near its
+  // quota limit; then the other Agent's next more capable tier on the Ladder. None
+  // that can start (that Agent is near its limit too, or there is no tier above): Paused.
+  // A Run its quota cut short waits for that Agent and reruns at the same tier.
+  private route(ticket: StoredTicket): ModelTier | undefined {
+    if (ticket.quotaHold === 'override' || ticket.quotaHold === 'override-same-tier' || !this.quota.nearLimit(ticket.tier.agent)) {
+      return ticket.tier;
+    }
+    if (ticket.quotaHold === 'same-tier') return undefined;
+    const other = nextTierOf(this.settings().ladder, ticket.tier, otherAgent(ticket.tier.agent));
+    return other && !this.quota.nearLimit(other.agent) ? other : undefined;
+  }
+
+  // Quota freed: every Paused Ticket that could start now returns to its previous state.
+  private quotaFreed(): void {
+    if (this.stopping.signal.aborted) return;
+    const { store } = this.deps;
+    for (const ticket of store.pausedTickets()) {
+      if (!this.route(ticket)) continue;
+      store.updateTicket(ticket.id, { state: ticket.pausedFrom ?? 'ready', pausedFrom: null });
+      this.emit(ticket.id);
+    }
+    this.schedule();
   }
 
   private freeSlot(agent: Agent): void {
@@ -467,6 +534,12 @@ export class Engine {
         // Not started again from here, so a lasting GitHub error can't spin.
         this.setState(id, 'ready');
         return;
+      case 'quota-hit':
+      case 'requeue':
+        // Routing either starts the Ticket with current quota or pauses it.
+        this.setState(id, 'ready');
+        this.schedule();
+        return;
       case 'failed':
         this.escalate(id, end.outcome, end.reason);
         return;
@@ -494,7 +567,7 @@ export class Engine {
     this.schedule(); // the next tier may be another Agent's: it queues for that Agent's slot
   }
 
-  // One Run: a fresh worktree, the Agent, then commits, push, draft PR and CI.
+  // A new Run prepares a worktree, runs the Agent, then publishes commits and checks CI.
   // The Agent's slot is held until the Agent has wound down, not while the
   // Orchestrator pushes, opens the PR and waits on CI.
   private async run(id: number, repo: TargetRepo): Promise<RunEnd> {
@@ -503,17 +576,33 @@ export class Engine {
     const workspace = new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name);
     const { runTimeLimitMinutes } = this.settings();
 
-    let folders: TicketFolders;
+    let folders: TicketFolders | undefined;
+    let priorHead: string | undefined;
     let runId: number;
     let agentEnd: AgentEnd<RunOutcome>;
+    const canStart = () => {
+      const route = this.route(store.getTicket(id)!);
+      return route !== undefined && tierLabel(route) === tierLabel(ticket.tier);
+    };
     try {
       try {
-        folders = await workspace.prepareTicket(ticket.issueNumber, ticket.branch, repo.defaultBranch);
+        const continuing = ticket.quotaHold === 'same-tier' || ticket.quotaHold === 'override-same-tier';
+        folders = continuing
+          ? await workspace.resumeTicket(ticket.issueNumber, ticket.branch)
+          : await workspace.prepareTicket(ticket.issueNumber, ticket.branch, repo.defaultBranch, {
+              canStart,
+              reset: store.hasRun(id),
+            });
+        if (continuing) priorHead = await workspace.branchHead(ticket.branch);
       } catch (error) {
         log('Could not prepare the worktree', error);
         return { kind: 'not-a-failure' };
       }
+      // Quota may have changed while the worktree was prepared: decide again before the
+      // Agent starts. The worktree stays as it is; nothing has run in it.
+      if (!folders || !canStart()) return { kind: 'requeue' };
       const instructions = runInstructions(ticket, store.lastFailureNote(id));
+      store.updateTicket(id, { quotaHold: null }); // the override and the hold cover one start only
       runId = store.startRun(id, ticket.tier, clock.now());
       this.emit(id);
       agentEnd = await this.runAgent('run', id, ticket.tier, folders, runOutcomeSchema, instructions, runTimeLimitMinutes);
@@ -521,7 +610,14 @@ export class Engine {
       this.freeSlot(ticket.tier.agent);
     }
     const endedAt = clock.now();
+    // Usage is kept whatever the outcome, a quota hit's and a crash's included.
+    if (agentEnd.usage) store.recordRunUsage(runId, priced(ticket.tier, agentEnd.usage));
     if (agentEnd.kind === 'stopped') return { kind: 'stopped' };
+    if (agentEnd.kind === 'quota-hit') {
+      store.updateTicket(id, { quotaHold: 'same-tier' });
+      store.endRun(runId, endedAt, 'quota-hit', "the Agent's quota ran out mid-Run");
+      this.emit(id);
+    }
     // The Run record shows the Agent's own report as soon as the Agent is done;
     // it gets its final outcome (no commits, red CI, ...) once that is known.
     if (agentEnd.kind === 'result') {
@@ -564,9 +660,7 @@ export class Engine {
       const jobsIfCommitted = () => (commits > 0 ? redJobsSoFar() : Promise.resolve([]));
       switch (agentEnd.kind) {
         case 'quota-hit':
-          store.endRun(runId, endedAt, 'quota-hit', "the Agent's quota ran out mid-Run");
-          this.emit(id);
-          return { kind: 'not-a-failure' };
+          return { kind: 'quota-hit' };
         case 'crashed':
           return fail('crashed', `the Agent crashed: ${agentEnd.message}`, { failedJobs: await jobsIfCommitted() });
         case 'timed-out':
@@ -583,7 +677,11 @@ export class Engine {
         this.emit(id);
         throw new NotYetHandled(`Run ended needs-permission: ${run.reason}`);
       }
-      if (commits === 0 || prNumber === null) {
+      // A quota retry keeps earlier commits, but those cannot satisfy this Run's success check.
+      const runCommits = priorHead === undefined
+        ? commits
+        : await workspace.commitsAhead(ticket.branch, repo.defaultBranch, priorHead);
+      if (runCommits === 0 || prNumber === null) {
         return fail('no-commits', 'the Run made no commits', { agentReason: run.reason });
       }
 
@@ -612,12 +710,15 @@ export class Engine {
         // Someone pushed to the Ticket's branch: never overwrite their work. Not the
         // Agent's failure, so no Model Tier is used up; the user decides (#30).
         const reason = `Not pushing: ${error.message}. Someone else's commits are on it; the Orchestrator won't overwrite them.`;
-        store.endRun(runId, endedAt, 'interrupted', reason);
-        this.emit(id);
+        if (agentEnd.kind !== 'quota-hit') {
+          store.endRun(runId, endedAt, 'interrupted', reason);
+          this.emit(id);
+        }
         return { kind: 'handback', reason };
       }
       // An Orchestrator or GitHub error is not the Agent's failure.
       log('Run cut short by an Orchestrator or GitHub error', error);
+      if (agentEnd.kind === 'quota-hit') return { kind: 'quota-hit' };
       store.endRun(runId, endedAt, 'interrupted', `Orchestrator or GitHub error: ${errorMessage(error)}`);
       this.emit(id);
       return { kind: 'not-a-failure' };
@@ -663,6 +764,7 @@ export class Engine {
       `# ${ticket.title}\n\n${ticket.body}`,
       this.settings().runTimeLimitMinutes,
     );
+    if (end.usage) store.recordReviewUsage(reviewId, priced(reviewTier, end.usage));
     if (end.kind !== 'result') throw new NotYetHandled(`Review ended ${end.kind}`);
     const review = end.result;
     store.endReview(reviewId, clock.now(), review.verdict, review.findings);
@@ -717,7 +819,10 @@ export class Engine {
         if (step === 'aborted' || step.done) break;
         const event = step.value;
         if (event.type === 'text') this.emitOutput(ticketId, event.text);
-        if (event.type === 'rate-limit' && event.status === 'rejected') quotaHit = true;
+        if (event.type === 'rate-limit') {
+          this.quota.record(event);
+          if (event.status === 'rejected' && event.agent === tier.agent) quotaHit = true;
+        }
         if (event.type === 'result' && result === undefined) result = schema.parse(event.result);
       }
     } catch (error) {
@@ -732,11 +837,12 @@ export class Engine {
     // A quota hit, once seen, is the outcome: a slow exit that crosses the time
     // limit afterwards must not turn it into a failure. Otherwise the time limit
     // or a bad exit fails the Run even after it reported a result.
-    if (this.stopping.signal.aborted) return { kind: 'stopped' };
-    if (quotaHit) return { kind: 'quota-hit' };
-    if (timeLimit.signal.aborted) return { kind: 'timed-out' };
-    if (crash !== undefined) return { kind: 'crashed', message: crash };
-    if (result !== undefined) return { kind: 'result', result };
+    const usage: { usage?: Usage } = result === undefined ? {} : { usage: (result as { usage: Usage }).usage };
+    if (this.stopping.signal.aborted) return { kind: 'stopped', ...usage };
+    if (quotaHit) return { kind: 'quota-hit', ...usage };
+    if (timeLimit.signal.aborted) return { kind: 'timed-out', ...usage };
+    if (crash !== undefined) return { kind: 'crashed', message: crash, ...usage };
+    if (result !== undefined) return { kind: 'result', result, ...usage };
     return { kind: 'crashed', message: `${mode} ended without a result` };
   }
 }

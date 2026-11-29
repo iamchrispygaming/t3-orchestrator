@@ -63,22 +63,53 @@ export class RepoWorkspace {
     };
   }
 
-  // A fresh worktree for the Ticket on `branch`, reset to the latest default branch.
-  // An earlier Run's worktree (and its commits on `branch`) is thrown away first.
-  prepareTicket(issueNumber: number, branch: string, defaultBranch: string): Promise<TicketFolders> {
+  // First dispatch can reuse a prepared checkout. Escalation resets to the latest
+  // default branch once Routing confirms the reserved Agent can still start.
+  prepareTicket(
+    issueNumber: number,
+    branch: string,
+    defaultBranch: string,
+    { canStart, reset }: { canStart: () => boolean; reset: boolean },
+  ): Promise<TicketFolders | undefined> {
     return serially(this.gitDir, async () => {
-      const { worktree, scratch } = this.ticketFolders(issueNumber);
+      const folders = this.ticketFolders(issueNumber);
+      const { worktree, scratch } = folders;
       await git(this.gitDir, 'fetch', '--prune', 'origin');
-      if (existsSync(worktree)) await git(this.gitDir, 'worktree', 'remove', '--force', worktree);
+      if (!canStart()) return undefined;
+      if (existsSync(worktree)) {
+        if (!reset) {
+          await mkdir(scratch, { recursive: true });
+          return folders;
+        }
+        await git(this.gitDir, 'worktree', 'remove', '--force', worktree);
+      }
       await git(this.gitDir, 'worktree', 'prune');
       await git(this.gitDir, 'worktree', 'add', '-B', branch, worktree, `origin/${defaultBranch}`);
       await mkdir(scratch, { recursive: true });
-      return { worktree, scratch };
+      return folders;
     });
   }
 
-  async commitsAhead(branch: string, defaultBranch: string): Promise<number> {
-    return Number(await git(this.gitDir, 'rev-list', '--count', `origin/${defaultBranch}..${branch}`));
+  // A quota retry continues the Ticket's work, including unpublished commits.
+  resumeTicket(issueNumber: number, branch: string): Promise<TicketFolders> {
+    return serially(this.gitDir, async () => {
+      const folders = this.ticketFolders(issueNumber);
+      if (!existsSync(folders.worktree)) {
+        await git(this.gitDir, 'worktree', 'prune');
+        await git(this.gitDir, 'worktree', 'add', folders.worktree, branch);
+      }
+      await mkdir(folders.scratch, { recursive: true });
+      return folders;
+    });
+  }
+
+  branchHead(branch: string): Promise<string> {
+    return git(this.gitDir, 'rev-parse', `refs/heads/${branch}`);
+  }
+
+  async commitsAhead(branch: string, defaultBranch: string, priorHead?: string): Promise<number> {
+    const excluded = priorHead === undefined ? [] : [`^${priorHead}`];
+    return Number(await git(this.gitDir, 'rev-list', '--count', `origin/${defaultBranch}..${branch}`, ...excluded));
   }
 
   // A fresh detached checkout of the latest default branch for a Planner session to read.
