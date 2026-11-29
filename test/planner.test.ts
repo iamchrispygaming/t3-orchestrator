@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { RunEvent } from '../src/server/agent-runner.ts';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { Plan, PlanDraft } from '../src/shared/api.ts';
 import { createApiClient, type EventStream } from '../src/web/api.ts';
-import { drafted, FakeAgentRunner, hang, round } from './support/fake-agent-runner.ts';
+import { drafted, FakeAgentRunner, hang, rateLimit, round, streaming } from './support/fake-agent-runner.ts';
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { commitFile, createBareRemote, git } from './support/git.ts';
@@ -47,6 +48,7 @@ describe('the Planner interview', () => {
   let remote: string;
   let github: FakeGitHub;
   let agent: FakeAgentRunner;
+  let clock: FakeClock;
   let servers: Server[];
 
   beforeEach(() => {
@@ -57,17 +59,65 @@ describe('the Planner interview', () => {
     github = new FakeGitHub();
     github.addRepo('acme', 'widgets', remote);
     agent = new FakeAgentRunner();
+    clock = new FakeClock();
   });
 
   afterEach(async () => {
     for (const server of servers) await server.close();
   });
 
-  function start() {
-    const server = createServer({ env: { T3O_DATA_DIR: dataDir }, github, agentRunner: agent, clock: new FakeClock() });
+  function start(initialQuota?: Extract<RunEvent, { type: 'rate-limit' }>) {
+    const server = createServer({ env: { T3O_DATA_DIR: dataDir }, github, agentRunner: agent, clock }, initialQuota);
     servers.push(server);
     return createApiClient((path, init) => Promise.resolve(server.app.request(path, init)));
   }
+
+  it('pauses at the Planner Agent’s near limit and resumes the same tier after a restart', async () => {
+    agent.script('plan', () => drafted(draft));
+    let api = start({ type: 'rate-limit', agent: 'claude', status: 'near-limit', resetsAt: '2026-01-01T09:05:00.000Z' });
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    let events = await api.events();
+    try {
+      const plan = await api.startPlan({ repoId: repo.id, idea: 'Add greetings.' });
+      expect((await settled(events, plan.id)).status).toBe('paused');
+      expect(agent.calls).toHaveLength(0);
+      await events.close();
+      for (const server of servers.splice(0)) await server.close();
+
+      api = start();
+      expect((await api.getPlan(plan.id)).status).toBe('paused');
+      events = await api.events();
+      clock.advance(5 * 60_000);
+      expect((await settled(events, plan.id)).status).toBe('drafted');
+      expect(agent.calls.map(({ mode, tier }) => ({ mode, tier }))).toEqual([{ mode: 'plan', tier: opusHigh }]);
+    } finally {
+      await events.close();
+    }
+  });
+
+  it('replays an unanswered Planner turn after a quota rejection', async () => {
+    const reset = new Date(clock.now().getTime() + 60_000);
+    agent
+      .script('plan', () => round([{ question: 'Which format?', recommended: 'Plain text.' }], { sessionId: 'planner-1' }))
+      .script('plan', () => streaming([rateLimit('claude', 'rejected', reset)], undefined, 'usage limit'))
+      .script('plan', () => drafted(draft, { sessionId: 'planner-1' }));
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    try {
+      const plan = await api.startPlan({ repoId: repo.id, idea: 'Add greetings.' });
+      expect((await settled(events, plan.id)).status).toBe('asking');
+      await api.replyToPlan(plan.id, { text: 'Use Markdown.' });
+      expect((await settled(events, plan.id)).status).toBe('paused');
+      clock.advance(60_000);
+      expect((await settled(events, plan.id)).status).toBe('drafted');
+      expect(agent.calls.at(-1)).toMatchObject({
+        mode: 'plan', tier: opusHigh, resumeSessionId: 'planner-1', instructions: expect.stringContaining('Use Markdown.'),
+      });
+    } finally {
+      await events.close();
+    }
+  });
 
   async function settled(events: EventStream, planId: number): Promise<Plan> {
     for (;;) {
@@ -75,6 +125,72 @@ describe('the Planner interview', () => {
       if (event.type === 'plan' && event.plan.id === planId && event.plan.status !== 'thinking') return event.plan;
     }
   }
+
+  it('grounds a Plan in the selected Target Repo issue', async () => {
+    github.addIssue('acme', 'widgets', { number: 37, title: 'Add a greeting', body: 'The greeting should be localised.' });
+    agent.script('plan', () => drafted(draft));
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    try {
+      const plan = await api.startPlan({ repoId: repo.id, seedIssueNumber: 37 });
+      expect(await settled(events, plan.id)).toMatchObject({ status: 'drafted', seedIssueNumber: 37 });
+      expect(agent.calls[0]).toMatchObject({ mode: 'plan', instructions: expect.stringContaining('The greeting should be localised.') });
+      expect(agent.calls[0]!.instructions).toContain('Add a greeting');
+    } finally {
+      await events.close();
+    }
+  });
+
+  it('links the approved Spec from the seed issue without editing its body, after a restart', async () => {
+    const body = 'Keep this **original** text.\n';
+    github.addIssue('acme', 'widgets', { number: 37, title: 'Add a greeting', body });
+    agent.script('plan', () => drafted(draft));
+    agent.otherwise('run', hang);
+    let api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    try {
+      const plan = await api.startPlan({ repoId: repo.id, seedIssueNumber: 37 });
+      expect((await settled(events, plan.id)).status).toBe('drafted');
+      expect(github.issue('acme', 'widgets', 37)!.comments).toEqual([]);
+      await events.close();
+      for (const server of servers.splice(0)) await server.close();
+
+      api = start();
+      const approved = await api.approvePlan(plan.id);
+      const seed = github.issue('acme', 'widgets', 37)!;
+      expect(seed.body).toBe(body);
+      expect(seed.comments).toEqual([
+        expect.stringContaining(`https://github.com/acme/widgets/issues/${approved.spec!.number}`),
+      ]);
+    } finally {
+      await events.close();
+    }
+  });
+
+  it('grounds Ticket drafting in the editable Ladder and the Agents’ door definition', async () => {
+    agent.script('plan', () => drafted(draft));
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const ladder = [
+      { ...draft.tickets[0]!.tier, note: 'Use for small file edits' },
+      { ...draft.tickets[1]!.tier, note: 'Use for cross-file changes' },
+    ];
+    await api.updateSettings({ ladder });
+    const events = await api.events();
+    try {
+      const plan = await api.startPlan({ repoId: repo.id, idea: 'Add greetings.' });
+      expect((await settled(events, plan.id)).status).toBe('drafted');
+      const { instructions } = agent.calls[0]!;
+      expect(instructions).toContain(JSON.stringify(ladder));
+      expect(instructions).toContain('You can walk back through two-way doors');
+      expect(instructions).toContain('Changes that involve destructive actions or hard-to-reverse decisions are one-way doors.');
+      expect(instructions).toMatch(/self-contained.*one PR.*checkable acceptance criteria/);
+    } finally {
+      await events.close();
+    }
+  });
 
   it('starts on "New idea" at the Planner tier, reading a fresh checkout of the default branch, and asks round 1 over SSE', async () => {
     let seenReadme = '';

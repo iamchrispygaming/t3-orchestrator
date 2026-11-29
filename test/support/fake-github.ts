@@ -26,7 +26,7 @@ export type FakePullRequest = NewPullRequest & {
 // A blocking issue: a number in the same repo, or an issue in another repo.
 export type BlockerSpec = number | { owner: string; name: string; number: number };
 
-type FakeIssue = Issue & { parent: IssueRef | null };
+type FakeIssue = Issue & { parent: IssueRef | null; comments: string[] };
 
 type FakeRepo = {
   owner: string;
@@ -120,7 +120,7 @@ export class FakeGitHub implements GitHub {
     }: { number: number; title: string; body: string; blockedBy?: BlockerSpec[]; labels?: string[]; parent?: IssueRef | null },
   ): void {
     const repo = this.repo(owner, name);
-    repo.issues.set(issue.number, { ...issue, labels: [...labels], parent, state: 'open' });
+    repo.issues.set(issue.number, { ...issue, labels: [...labels], parent, state: 'open', comments: [] });
     repo.blockedBy.set(issue.number, blockedBy);
     repo.version++;
   }
@@ -270,7 +270,7 @@ export class FakeGitHub implements GitHub {
     const repo = this.repo(owner, name);
     while (repo.issues.has(repo.nextIssueNumber)) repo.nextIssueNumber++;
     const number = repo.nextIssueNumber++;
-    repo.issues.set(number, { ...issue, labels: [...(issue.labels ?? [])], parent: null, number, state: 'open' });
+    repo.issues.set(number, { ...issue, labels: [...(issue.labels ?? [])], parent: null, number, state: 'open', comments: [] });
     repo.version++;
     if (this.loseCreateIssueAfter !== null && this.loseCreateIssueAfter-- === 0) {
       this.loseCreateIssueAfter = null;
@@ -283,6 +283,17 @@ export class FakeGitHub implements GitHub {
     this.record('findIssueByMarker', owner, name);
     const found = [...this.repo(owner, name).issues.values()].find((issue) => issue.body.includes(marker));
     return found ? { owner, name, number: found.number } : null;
+  }
+
+  async ensureIssueComment({ owner, name, number }: IssueRef, body: string): Promise<void> {
+    this.maybeFail('ensureIssueComment');
+    const repo = this.repo(owner, name);
+    const issue = repo.issues.get(number);
+    if (!issue) throw new Error(`no issue #${number} on ${owner}/${name}`);
+    if (!issue.comments.includes(body)) {
+      issue.comments.push(body);
+      repo.version++;
+    }
   }
 
   failNextSubIssue(): void {

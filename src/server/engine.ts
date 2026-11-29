@@ -52,6 +52,7 @@ import {
 } from './ladder.ts';
 import type { Notifier } from './notifier.ts';
 import { Quota } from './quota.ts';
+import { prSkill } from './pr-skill.ts';
 import type { ReviewContext, Store, StoredPlan, StoredTicket } from './store.ts';
 import { priced } from './usage.ts';
 import { BranchMoved, RepoWorkspace, type TicketFolders } from './workspace.ts';
@@ -97,6 +98,7 @@ export type EngineDeps = {
   log: (message: string, error?: unknown) => void;
   // Stops the Target Repo's Planner work and waits until it has let go of the repo's folder.
   stopPlannerWork: (repoId: number) => Promise<void>;
+  resumePausedPlans: () => void;
 };
 
 type Call = 'one-way' | 'two-way' | 'unclear';
@@ -177,7 +179,6 @@ function failureNote(tier: ModelTier, outcome: RunOutcomeKind, reason: string, d
   ].join('\n\n');
 }
 
-const prSkill = readFileSync(new URL('./skills/pr/SKILL.md', import.meta.url), 'utf8');
 const codeReviewSkill = readFileSync(new URL('./skills/code-review/SKILL.md', import.meta.url), 'utf8');
 
 function runInstructions(ticket: StoredTicket, note: string | null): string {
@@ -453,6 +454,10 @@ export class Engine {
       for (const ticket of draft.tickets) {
         for (const key of new Set(ticket.blockedBy)) await github.addBlocker(issues.get(ticket.key)!, issues.get(key)!);
       }
+      if (plan.seedIssueNumber !== undefined) {
+        const url = `https://github.com/${spec.owner}/${spec.name}/issues/${spec.number}`;
+        await github.ensureIssueComment({ owner, name, number: plan.seedIssueNumber }, `Planned in [Spec #${spec.number}](${url}).`);
+      }
       const approved = await this.registerApprovedPlan({
         repoId,
         tickets: draft.tickets.map(({ key, tier, door }) => ({ issueNumber: issues.get(key)!.number, tier, door })),
@@ -699,6 +704,10 @@ export class Engine {
     this.quota.record(event);
   }
 
+  nearQuotaLimit(agent: Agent): boolean {
+    return this.quota.nearLimit(agent);
+  }
+
   private routingLadder(): ModelTier[] {
     return this.settings().ladder.map((tier) => modelTierSchema.parse(tier));
   }
@@ -842,6 +851,7 @@ export class Engine {
   // Quota freed: every Paused Ticket that could start now returns to its previous state.
   private quotaFreed(): void {
     if (this.stopping.signal.aborted) return;
+    this.deps.resumePausedPlans();
     const { store } = this.deps;
     for (const ticket of store.pausedTickets()) {
       if (!this.route(ticket)) continue;

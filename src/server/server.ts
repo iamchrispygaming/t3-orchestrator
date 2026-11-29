@@ -82,9 +82,13 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     dataFolder,
     log,
     stopPlannerWork: (repoId) => planner.stopTurnsOn(repoId),
+    resumePausedPlans: () => planner.resumePaused(),
   });
   const planner = new Planner({
     store,
+    github: deps.github,
+    nearQuotaLimit: (agent) => engine.nearQuotaLimit(agent),
+    recordQuota: (event) => engine.recordQuota(event),
     ladder: () => engine.settings().ladder,
     approveDraft: (id, repoId, draft) => engine.approveDraft(id, repoId, draft),
     agentRunner: deps.agentRunner,
@@ -92,8 +96,8 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     dataFolder,
     log,
   });
-  planner.resume();
   engine.start(initialQuota);
+  planner.resume();
   const quotaStop = new AbortController();
   let cancelQuotaRefresh: (() => void) | undefined;
   let quotaRefresh: Promise<void> | undefined;

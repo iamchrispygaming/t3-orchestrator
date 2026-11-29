@@ -145,6 +145,7 @@ const migrations: string[] = [
    ALTER TABLE tickets ADD COLUMN quota_hold TEXT;`,
   `ALTER TABLE tickets ADD COLUMN fix_up TEXT;`,
   `ALTER TABLE tickets ADD COLUMN review_context TEXT;`,
+  `ALTER TABLE plans ADD COLUMN seed_issue_number INTEGER;`,
 ];
 
 // Run outcomes that are not failures: the next Run's instructions skip past them
@@ -202,6 +203,7 @@ export type CostHistoryRow = { kind: 'run' | 'review'; tier: ModelTier; costUsd:
 export type StoredPlan = {
   id: number;
   repoId: number;
+  seedIssueNumber?: number;
   tier: ModelTier;
   status: PlanStatus;
   createdAt: string;
@@ -625,13 +627,13 @@ export class Store {
   }
 
   // A new Plan and its idea, saved together so no one ever sees a Plan without its idea.
-  addPlan(plan: { repoId: number; tier: ModelTier; idea: string; createdAt: Date }): StoredPlan {
+  addPlan(plan: { repoId: number; tier: ModelTier; idea: string; createdAt: Date; seedIssueNumber?: number }): StoredPlan {
     const at = plan.createdAt.toISOString();
     this.db.exec('BEGIN');
     try {
       const { lastInsertRowid } = this.db
-        .prepare("INSERT INTO plans (repo_id, tier, status, created_at) VALUES (?, ?, 'thinking', ?)")
-        .run(plan.repoId, JSON.stringify(plan.tier), at);
+        .prepare("INSERT INTO plans (repo_id, tier, status, created_at, seed_issue_number) VALUES (?, ?, 'thinking', ?, ?)")
+        .run(plan.repoId, JSON.stringify(plan.tier), at, plan.seedIssueNumber ?? null);
       const id = Number(lastInsertRowid);
       this.addPlanMessage(id, { from: 'user', text: plan.idea, justDraft: false, at });
       this.db.exec('COMMIT');
@@ -724,6 +726,7 @@ function toPlan(row: Row): StoredPlan {
     status: String(row.status) as PlanStatus,
     createdAt: String(row.created_at),
     sessionId: row.session_id == null ? null : String(row.session_id),
+    ...(row.seed_issue_number == null ? {} : { seedIssueNumber: Number(row.seed_issue_number) }),
     publishedIssues: row.published_issues == null ? [] : (JSON.parse(String(row.published_issues)) as IssueRef[]),
     ...(row.approved_plan_id == null ? {} : { approvedPlanId: Number(row.approved_plan_id) }),
     draft: row.draft == null ? null : (JSON.parse(String(row.draft)) as PlanDraft),

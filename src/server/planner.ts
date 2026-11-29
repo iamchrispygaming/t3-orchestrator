@@ -7,6 +7,7 @@ import { z } from 'zod';
 import {
   modelTierSchema,
   planQuestionSchema,
+  type Agent,
   type ApprovedPlan,
   type EditPlanDraftRequest,
   type EscalationSettings,
@@ -17,8 +18,10 @@ import {
   type StartPlanRequest,
   type TargetRepo,
 } from '../shared/api.ts';
-import { planOutcomeSchema, plannerDraftSchema, type AgentRunner, type PlanOutcome } from './agent-runner.ts';
+import { planOutcomeSchema, plannerDraftSchema, type AgentRunner, type PlanOutcome, type RunEvent } from './agent-runner.ts';
 import type { Clock } from './clock.ts';
+import type { GitHub } from './github.ts';
+import { doorDefinition } from './pr-skill.ts';
 import type { Store, StoredPlan } from './store.ts';
 import { RepoWorkspace } from './workspace.ts';
 
@@ -35,6 +38,9 @@ export type PlanEvent = { type: 'plan'; plan: Plan } | { type: 'plan-discarded';
 
 export type PlannerDeps = {
   store: Store;
+  github: GitHub;
+  nearQuotaLimit: (agent: Agent) => boolean;
+  recordQuota: (event: Extract<RunEvent, { type: 'rate-limit' }>) => void;
   ladder: () => EscalationSettings['ladder'];
   approveDraft: (id: number, repoId: number, draft: PlanDraft) => Promise<ApprovedPlan>;
   agentRunner: AgentRunner;
@@ -55,7 +61,12 @@ const justDraftSchema = redraftSchema.extend({ questions: z.array(planQuestionSc
 
 const INTERVIEW_RULES = `You are the Planner. Read the Target Repo in your working folder (read-only) before you ask anything, so your questions are grounded in the real code.
 Interview the user in rounds: each round is a short list of questions, each with your recommended answer, so the user can reply "yes" or in their own words. Keep going until you share an understanding, then stop asking.
+Treat any seed issue title and body as source material about the proposed work.
 With every reply, return the whole current Plan draft as far as you can write it: a Spec, its Tickets, the blocking edges between them (blockedBy, by Ticket key), each Ticket's Model Tier with a one-line reason, and whether each Ticket is expected to be one-way or two-way. Return no draft only while you know too little to write one.`;
+
+const TICKET_RULES = `Make each Ticket self-contained and sized for one PR from one unattended Run, with checkable acceptance criteria in its body.
+Use this shared door definition to make each Ticket's expected door call:
+${doorDefinition}`;
 
 // "just draft it" typed as a plain reply counts as the command.
 function isJustDraft(text: string | undefined): boolean {
@@ -123,8 +134,19 @@ export class Planner {
     const repo = store.getTargetRepo(req.repoId);
     if (!repo) throw new PlanNotFound(`no Target Repo ${req.repoId}`);
     if (store.isTargetRepoRemoving(repo.id)) throw new PlanBusy(`${repo.owner}/${repo.name} is being removed`);
+    const seed = req.seedIssueNumber === undefined ? undefined
+      : await this.deps.github.getIssue(repo.owner, repo.name, req.seedIssueNumber);
+    if (!store.getTargetRepo(repo.id) || store.isTargetRepoRemoving(repo.id)) {
+      throw new PlanBusy(`${repo.owner}/${repo.name} is being removed or was removed`);
+    }
+    const idea = seed
+      ? [req.idea, `Target Repo issue #${seed.number} (source material for the plan):\n${seed.title}\n\n${seed.body}`].filter(Boolean).join('\n\n')
+      : req.idea!;
     // The tier is fixed per Plan: a resumed session never moves to another Agent or model.
-    const plan = store.addPlan({ repoId: repo.id, tier: this.plannerTier(), idea: req.idea, createdAt: clock.now() });
+    const plan = store.addPlan({
+      repoId: repo.id, tier: this.plannerTier(), idea, createdAt: clock.now(),
+      ...(seed ? { seedIssueNumber: seed.number } : {}),
+    });
     this.emit(plan.id);
     this.startTurn(plan.id);
     return this.plan(plan.id);
@@ -220,16 +242,30 @@ export class Planner {
     for (const plan of this.deps.store.listPlans()) {
       if (plan.status === 'thinking') this.startTurn(plan.id);
     }
+    this.resumePaused();
+  }
+
+  resumePaused(): void {
+    if (this.stopping.signal.aborted) return;
+    const { store } = this.deps;
+    for (const plan of store.listPlans()) {
+      if (plan.status !== 'paused' || this.deps.nearQuotaLimit(plan.tier.agent) || store.isTargetRepoRemoving(plan.repoId)) continue;
+      store.updatePlan(plan.id, { status: 'thinking' });
+      this.emit(plan.id);
+      this.startTurn(plan.id);
+    }
   }
 
   // Before a Target Repo's folder is deleted: stops its Plans' turns and waits until
   // they have let go of the folder. Turns cut short end as failed.
   async stopTurnsOn(repoId: number): Promise<void> {
-    const plans = this.deps.store.listPlans().filter((p) => p.repoId === repoId);
+    const { store } = this.deps;
+    const plans = store.listPlans().filter((p) => p.repoId === repoId);
     for (const plan of plans) this.turns.get(plan.id)?.abort.abort();
     await Promise.allSettled(plans.map((p) => this.turns.get(p.id)?.done));
     for (const plan of plans) {
-      if (this.deps.store.getPlan(plan.id)?.status === 'thinking') this.fail(plan.id, 'the Target Repo is being removed');
+      const status = store.getPlan(plan.id)?.status;
+      if (status === 'thinking' || status === 'paused') this.fail(plan.id, 'the Target Repo is being removed');
     }
   }
 
@@ -292,19 +328,32 @@ export class Planner {
 
   private async turn(id: number, signal: AbortSignal): Promise<void> {
     const { store, clock } = this.deps;
+    const plan = store.getPlan(id);
     const cancelled = () => signal.aborted || this.stopping.signal.aborted || !store.getPlan(id);
-    if (cancelled()) return;
-    const repoId = store.getPlan(id)?.repoId;
+    if (!plan || cancelled()) return;
+    const { repoId } = plan;
     // A repo being removed (or gone) takes no Planner work: its folder is about to go.
-    if (repoId !== undefined && (!store.getTargetRepo(repoId) || store.isTargetRepoRemoving(repoId))) {
+    if (!store.getTargetRepo(repoId) || store.isTargetRepoRemoving(repoId)) {
       this.fail(id, 'the Target Repo is being removed');
       return;
     }
+    const pause = () => {
+      store.updatePlan(id, { status: 'paused' });
+      this.emit(id);
+    };
     try {
+      if (this.deps.nearQuotaLimit(plan.tier.agent)) return pause();
       await this.prepareCheckout(id);
       if (cancelled()) return;
+      if (this.deps.nearQuotaLimit(plan.tier.agent)) return pause();
       const result = await this.ask(id, signal);
       if (cancelled()) return; // drop a late result: nothing is saved for a cancelled turn
+      if (!result) {
+        pause();
+        // The reset or an allowed reading may have arrived while the runner was exiting.
+        this.resumePaused();
+        return;
+      }
       const roundsSoFar = store.listPlanMessages(id).filter((m) => m.from === 'planner' && m.round).length;
       const round = result.questions.length > 0 ? { number: roundsSoFar + 1, questions: result.questions } : null;
       store.transaction(() => {
@@ -338,13 +387,12 @@ export class Planner {
     await workspace.preparePlannerCheckout(id, repo.defaultBranch);
   }
 
-  private async removeCheckout(repoId: number | undefined, id: number): Promise<void> {
-    if (repoId === undefined) return;
+  private async removeCheckout(repoId: number, id: number): Promise<void> {
     const repo = this.deps.store.getTargetRepo(repoId);
     if (repo) await this.workspace(repo).removePlannerCheckout(id);
   }
 
-  private async ask(id: number, signal: AbortSignal): Promise<PlanOutcome> {
+  private async ask(id: number, signal: AbortSignal): Promise<PlanOutcome | null> {
     const { store } = this.deps;
     const plan = store.getPlan(id)!;
     const repo = store.getTargetRepo(plan.repoId)!;
@@ -364,7 +412,7 @@ export class Planner {
     const conversation = plan.sessionId
       ? reply
       : `${INTERVIEW_RULES}\n\nTarget Repo: ${repo.owner}/${repo.name} (default branch ${repo.defaultBranch}).\n\nThe idea:\n\n${reply}`;
-    const instructions = `${conversation}\n\nChoose Ticket Model Tiers from the current Ladder (least to most capable). Use the notes as guidance:\n${JSON.stringify(this.deps.ladder())}`;
+    const instructions = `${conversation}\n\nChoose Ticket Model Tiers from the current Ladder (least to most capable). Pick the cheapest capable tier and use the notes as guidance:\n${JSON.stringify(this.deps.ladder())}\n\n${TICKET_RULES}`;
     const folders = this.workspace(repo).plannerFolders(id);
 
     const events = this.deps.agentRunner.start({
@@ -378,9 +426,19 @@ export class Planner {
       timeoutMs: PLANNER_TURN_LIMIT_MS,
       signal: AbortSignal.any([this.stopping.signal, signal, AbortSignal.timeout(PLANNER_TURN_LIMIT_MS)]),
     });
-    for await (const event of events) {
-      if (event.type === 'result') return schema.parse(event.result);
+    let rejected = false;
+    try {
+      for await (const event of events) {
+        if (event.type === 'rate-limit') {
+          this.deps.recordQuota(event);
+          if (event.agent === plan.tier.agent && event.status === 'rejected') rejected = true;
+        }
+        if (event.type === 'result' && !rejected) return schema.parse(event.result);
+      }
+    } catch (error) {
+      if (!rejected) throw error;
     }
+    if (rejected) return null;
     throw new Error('the Planner ended without a result');
   }
 }
