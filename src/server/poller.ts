@@ -52,9 +52,8 @@ export class GitHubPoller {
         if (probe.changed) {
           const read = engine.beginLabelRead();
           const snapshot = await github.readRepo(repo.owner, repo.name);
-          engine.reconcile(repo.id, snapshot, read);
-          // Only a reconciled read moves the ETag on, so a failed read is retried next poll.
-          this.etags.set(repo.id, probe.etag);
+          // Retry when any labels were skipped because a newer issue read overtook the poll.
+          if (engine.reconcile(repo.id, snapshot, read)) this.etags.set(repo.id, probe.etag);
         }
       } catch (error) {
         log(`Polling ${repo.owner}/${repo.name} failed`, error);

@@ -161,7 +161,7 @@ describe('following GitHub by polling', () => {
   const release = (repo: string, issueNumber: number) => holds.get(`${repo}#${issueNumber}`)!.release();
   const releaseReview = (repo: string, issueNumber: number) => holds.get(`review:${repo}#${issueNumber}`)!.release();
   const reviewStarted = (repo: string, issueNumber: number) =>
-    agent.calls.some((c) => c.mode === 'review' && c.cwd.endsWith(join(repo, 'work', String(issueNumber))));
+    agent.calls.some((c) => c.mode === 'review' && c.cwd.endsWith(join(repo, 'review', String(issueNumber))));
   const runTiers = (repo: string, issueNumber: number) =>
     agent.calls
       .filter((c: RunRequest) => c.mode === 'run' && c.cwd.endsWith(join(repo, 'work', String(issueNumber))))
@@ -193,11 +193,13 @@ describe('following GitHub by polling', () => {
     github.setLabels('acme', 'widgets', 9, ['model:codex:gpt-6.2-sol/low']);
     await poll();
 
-    await reached(ticket.id, (t) => t.state === 'merged');
+    // The rerouted Run starts while Claude is full. Its Review needs a Claude slot.
+    while (runTiers('widgets', 9).length === 0) await settle();
     expect(runTiers('widgets', 9)).toEqual([solLow]);
-    expect((await api.getTicket(ticket.id)).tier).toEqual(solLow);
     release('gadgets', 1);
     release('widgets', 8);
+    await reached(ticket.id, (t) => t.state === 'merged');
+    expect((await api.getTicket(ticket.id)).tier).toEqual(solLow);
     for (const t of busy) await reached(t.id, (s) => s.state === 'merged');
   });
 
@@ -476,10 +478,44 @@ describe('following GitHub by polling', () => {
     expect(github.calls.filter((c) => c.method === 'mergePullRequest')).toEqual([]);
     expect((await api.getTicket(ticket.id)).state).toBe('reviewing');
 
-    await poll(); // stores door:two-way; both now agree
+    await poll(); // rechecks the two-way door stored by the fresh read
     await reached(ticket.id, (t) => t.state === 'merged');
     expect(github.pulls('acme', 'widgets')[0]).toMatchObject({ merged: true, mergeMethod: 'squash' });
   });
+
+  for (const [plannedDoor, editedDoor, state] of [
+    ['two-way', 'one-way', 'awaiting-merge'],
+    ['one-way', 'two-way', 'merged'],
+  ] as const) {
+    it(`honours a door edited to ${editedDoor} when the pre-merge read overtakes the poll`, async () => {
+      const widgets = await addRepo('widgets');
+      const ticket = await register(widgets, 7, { door: plannedDoor, labels: [`door:${plannedDoor}`], holdReview: true });
+      while (!reviewStarted('widgets', 7)) await settle();
+      await poll();
+
+      github.setLabels('acme', 'widgets', 7, [`door:${editedDoor}`]);
+      const snapshot = releaseInTeardown(github.holdReadRepo('acme', 'widgets'));
+      await poll();
+      await snapshot.arrived;
+      const read = releaseInTeardown(github.holdGetIssue('acme', 'widgets', 7));
+      releaseReview('widgets', 7);
+      await read.arrived;
+      read.release();
+      await settle();
+      const doorBeforePoll = (await api.getTicket(ticket.id)).door;
+      snapshot.release();
+      await settle();
+
+      github.calls.length = 0;
+      await poll(); // no further GitHub change, but the skipped snapshot must be retried
+      expect(await api.getTicket(ticket.id)).toMatchObject({ door: editedDoor, state });
+      expect(doorBeforePoll).toBe(editedDoor);
+      expect(github.calls.map((c) => c.method)).toContain('readRepo');
+      expect(github.pulls('acme', 'widgets')[0]).toMatchObject(
+        state === 'merged' ? { merged: true, mergeMethod: 'squash' } : { merged: false },
+      );
+    });
+  }
 
   it('ignores another PR from the same branch once the Ticket has its PR number', async () => {
     const widgets = await addRepo('widgets');

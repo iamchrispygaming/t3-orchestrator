@@ -38,7 +38,7 @@ import type { Clock } from './clock.ts';
 import { deleteRunLogs } from './data-folder.ts';
 import type { FailedJob, GitHub, IssueRef, NewIssue, RepoSnapshot } from './github.ts';
 import { doorFromLabels, tierFromLabels } from './labels.ts';
-import { DEFAULT_ESCALATION_SETTINGS, nextTier, nextTierOf, otherAgent, tierLabel } from './ladder.ts';
+import { DEFAULT_ESCALATION_SETTINGS, nextTier, nextTierOf, otherAgent, reviewerTier, tierLabel } from './ladder.ts';
 import type { Notifier } from './notifier.ts';
 import { Quota } from './quota.ts';
 import type { Store, StoredTicket } from './store.ts';
@@ -376,8 +376,9 @@ export class Engine {
 
   // Applies one read of a Target Repo from GitHub to its Tickets. Matched by
   // repo and issue number together: Target Repos can share issue numbers.
-  reconcile(repoId: number, snapshot: RepoSnapshot, read: number): void {
+  reconcile(repoId: number, snapshot: RepoSnapshot, read: number): boolean {
     const { store } = this.deps;
+    let fullyReconciled = true;
     for (const ticket of store.listTickets().filter((t) => t.repoId === repoId)) {
       if (ticket.state === 'merged') continue;
       const pr = snapshot.pullRequests.find((p) => p.number === ticket.prNumber);
@@ -386,15 +387,24 @@ export class Engine {
         continue;
       }
       const issue = snapshot.issues.find((i) => i.number === ticket.issueNumber);
-      if (!issue || read < (this.labelObservations.get(ticket.id) ?? 0)) continue;
-      this.labelObservations.set(ticket.id, read);
-      const updated = this.applyLabels(ticket, { door: doorFromLabels(issue.labels), tier: tierFromLabels(issue.labels) });
+      if (!issue) continue;
+      if (read < (this.labelObservations.get(ticket.id) ?? 0)) {
+        fullyReconciled = false;
+        continue;
+      }
+      const updated = this.recordLabels(ticket, issue.labels, read);
       const pending = this.pendingMerges.get(ticket.id);
       if (pending && read > pending.read && (updated.state !== 'awaiting-merge' || updated.door === 'two-way')) {
         this.track(this.decideMerge(ticket.id, pending.prNumber));
       }
     }
     this.schedule();
+    return fullyReconciled;
+  }
+
+  private recordLabels(ticket: StoredTicket, labels: string[], read: number): StoredTicket {
+    this.labelObservations.set(ticket.id, read);
+    return this.applyLabels(ticket, { door: doorFromLabels(labels), tier: tierFromLabels(labels) });
   }
 
   // A door label edited before merge replaces the planned door. A model label edited
@@ -422,8 +432,7 @@ export class Engine {
     const current = store.getTicket(id)!;
     // Compare when reads started so an older response cannot overwrite newer labels.
     if (current.state === 'merged' || read < (this.labelObservations.get(id) ?? 0)) return current;
-    this.labelObservations.set(id, read);
-    return this.applyLabels(current, { door: doorFromLabels(labels), tier: tierFromLabels(labels) });
+    return this.recordLabels(current, labels, read);
   }
 
   // Auto-merges a Ticket every Agent called Two-way only when a fresh label read and
@@ -450,7 +459,7 @@ export class Engine {
         const stored = store.getTicket(id)!;
         if (stored.state === 'merged') return;
         const latest = this.labelObservations.get(id) ?? 0;
-        if (read > latest) this.labelObservations.set(id, read);
+        if (read > latest) this.recordLabels(stored, labels, read);
         // With no door label, the planned door stands.
         const fresh = doorFromLabels(labels) ?? stored.door;
         if (stored.door === 'one-way' && (fresh === 'one-way' || latest > read)) {
