@@ -75,6 +75,7 @@ export const ticketSchema = z.object({
   tier: modelTierSchema,
   door: doorSchema,
   state: ticketStateSchema,
+  reviewTier: modelTierSchema.optional(),
   prNumber: z.number().int().nullable(),
   handbackReason: z.string().nullable(), // why the Ticket is the user's now; set only in Handback
 });
@@ -234,7 +235,7 @@ export const escalationSettingsSchema = z.object({
   // Least to most capable. Escalation climbs it one Model Tier per failure, so a
   // tier listed twice would be retried forever.
   ladder: z
-    .array(modelTierSchema)
+    .array(modelTierSchema.extend({ note: z.string().optional() }))
     .min(1)
     .refine(
       (ladder) => new Set(ladder.map((t) => `${t.agent}:${t.model}/${t.effort}`)).size === ladder.length,
@@ -251,16 +252,44 @@ export const escalationSettingsSchema = z.object({
 });
 export type EscalationSettings = z.infer<typeof escalationSettingsSchema>;
 
-export const settingsSchema = escalationSettingsSchema.extend({ plannerTier: modelTierSchema });
+const notificationSettingsSchema = z.strictObject({
+  plannerQuestion: z.boolean(),
+  planDraft: z.boolean(),
+  mergeCheckpoint: z.boolean(),
+  handback: z.boolean(),
+  allPaused: z.boolean(),
+  systemTrouble: z.boolean(),
+});
+export type NotificationSettings = z.infer<typeof notificationSettingsSchema>;
+
+const repoSettingsSchema = z.strictObject({ autoMerge: z.boolean(), advisoryReview: z.boolean() });
+export type RepoSettings = z.infer<typeof repoSettingsSchema>;
+const repoIdKeySchema = z.string().regex(/^[1-9][0-9]*$/);
+
+export const settingsSchema = escalationSettingsSchema.extend({
+  plannerTier: modelTierSchema,
+  parallelLimits: parallelLimitsSchema,
+  logRetentionDays: z.number().int().positive(),
+  notifications: notificationSettingsSchema,
+  repoSettings: z.record(repoIdKeySchema, repoSettingsSchema),
+});
 export type Settings = z.infer<typeof settingsSchema>;
 
 // PUT /api/settings changes only the settings it names.
-export const updateSettingsRequestSchema = settingsSchema.partial();
+export const updateSettingsRequestSchema = settingsSchema.extend({
+  parallelLimits: updateParallelLimitsRequestSchema.strict(),
+  notifications: notificationSettingsSchema.partial(),
+  repoSettings: z.record(repoIdKeySchema, repoSettingsSchema.partial()),
+}).partial();
 export type UpdateSettingsRequest = z.infer<typeof updateSettingsRequestSchema>;
 
-// GET /api/system: which Agents the Orchestrator can run right now, in a fixed order.
+// GET /api/system: Agent availability and local system health.
 export const systemStatusSchema = z.object({
   agents: z.array(z.object({ agent: agentSchema, connected: z.boolean() })),
+  slotsInUse: z.record(agentSchema, z.number().int().nonnegative()),
+  github: z.enum(['not-polled', 'reachable', 'poll-failed']),
+  lastPollAt: z.iso.datetime().nullable(),
+  dataFolderBytes: z.number().int().nonnegative().nullable(),
 });
 export type SystemStatus = z.infer<typeof systemStatusSchema>;
 

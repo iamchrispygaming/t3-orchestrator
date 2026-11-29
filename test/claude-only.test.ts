@@ -82,7 +82,7 @@ describe('Claude Code only (Codex not connected)', () => {
   const startedTiers = (mode: RunRequest['mode']) => agent.calls.filter((c) => c.mode === mode).map((c) => c.tier);
 
   it('reports which Agents are connected', async () => {
-    expect(await start().getSystem()).toEqual({
+    expect(await start().getSystem()).toMatchObject({
       agents: [
         { agent: 'claude', connected: true },
         { agent: 'codex', connected: false },
@@ -91,7 +91,7 @@ describe('Claude Code only (Codex not connected)', () => {
   });
 
   it('reports both Agents connected when the runner can start both', async () => {
-    expect(await start(new FakeAgentRunner()).getSystem()).toEqual({
+    expect(await start(new FakeAgentRunner()).getSystem()).toMatchObject({
       agents: [
         { agent: 'claude', connected: true },
         { agent: 'codex', connected: true },

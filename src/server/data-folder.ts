@@ -1,4 +1,4 @@
-import { rm } from 'node:fs/promises';
+import { lstat, readdir, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -46,4 +46,20 @@ export function runLogPath(dataFolder: string, runId: number): string {
 
 export async function deleteRunLogs(dataFolder: string, runIds: number[]): Promise<void> {
   for (const runId of runIds) await rm(runLogPath(dataFolder, runId), { force: true });
+}
+
+// Count files without following symlinks out of the data folder. A Run or
+// housekeeping can delete an entry while the scan is in progress.
+export async function dataFolderSize(path: string): Promise<number> {
+  try {
+    const info = await lstat(path);
+    if (info.isFile()) return info.size;
+    if (!info.isDirectory()) return 0;
+    let bytes = 0;
+    for (const name of await readdir(path)) bytes += await dataFolderSize(join(path, name));
+    return bytes;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw error;
+  }
 }

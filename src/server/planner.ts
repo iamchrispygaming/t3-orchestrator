@@ -9,6 +9,7 @@ import {
   planQuestionSchema,
   type ApprovedPlan,
   type EditPlanDraftRequest,
+  type EscalationSettings,
   type PlanDraft,
   type ModelTier,
   type Plan,
@@ -34,6 +35,7 @@ export type PlanEvent = { type: 'plan'; plan: Plan } | { type: 'plan-discarded';
 
 export type PlannerDeps = {
   store: Store;
+  ladder: () => EscalationSettings['ladder'];
   approveDraft: (id: number, repoId: number, draft: PlanDraft) => Promise<ApprovedPlan>;
   agentRunner: AgentRunner;
   clock: Clock;
@@ -359,9 +361,10 @@ export class Planner {
     const reply = plan.draft
       ? [request, "Use the current Plan draft below as the basis for your reply, including the user's direct edits. Return the full updated draft when you redraw it.", JSON.stringify(plan.draft, null, 2)].join('\n\n')
       : request;
-    const instructions = plan.sessionId
+    const conversation = plan.sessionId
       ? reply
       : `${INTERVIEW_RULES}\n\nTarget Repo: ${repo.owner}/${repo.name} (default branch ${repo.defaultBranch}).\n\nThe idea:\n\n${reply}`;
+    const instructions = `${conversation}\n\nChoose Ticket Model Tiers from the current Ladder (least to most capable). Use the notes as guidance:\n${JSON.stringify(this.deps.ladder())}`;
     const folders = this.workspace(repo).plannerFolders(id);
 
     const events = this.deps.agentRunner.start({

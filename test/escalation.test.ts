@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { RunRequest } from '../src/server/agent-runner.ts';
@@ -8,6 +8,7 @@ import { createApiClient, type EventStream } from '../src/web/api.ts';
 import { approve, delay, done, FakeAgentRunner, hang, noResult, quotaHit } from './support/fake-agent-runner.ts';
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
+import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote, git } from './support/git.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
@@ -35,6 +36,7 @@ describe('Escalation', () => {
   let github: FakeGitHub;
   let agent: FakeAgentRunner;
   let clock: FakeClock;
+  let notifier: FakeNotifier;
   let servers: Server[];
 
   beforeEach(() => {
@@ -46,6 +48,7 @@ describe('Escalation', () => {
     github.addIssue('acme', 'widgets', { number: 7, title: 'Add a greeting file', body: 'Write hello.txt.' });
     agent = new FakeAgentRunner();
     clock = new FakeClock('2026-01-01T09:00:00.000Z');
+    notifier = new FakeNotifier();
   });
 
   afterEach(async () => {
@@ -53,7 +56,7 @@ describe('Escalation', () => {
   });
 
   function start() {
-    const server = createServer({ env: { T3O_DATA_DIR: join(root, 'data') }, github, agentRunner: agent, clock });
+    const server = createServer({ env: { T3O_DATA_DIR: join(root, 'data') }, github, agentRunner: agent, clock, notifier });
     servers.push(server);
     return createApiClient((path, init) => Promise.resolve(server.app.request(path, init)));
   }
@@ -98,12 +101,127 @@ describe('Escalation', () => {
   it('defaults the Ladder to the Spec six tiers and the Run time limit to 60 minutes', async () => {
     const settings = await start().getSettings();
 
-    expect(settings).toEqual({
+    expect(settings).toMatchObject({
       plannerTier: opus,
       ladder: [haiku, solLow, sonnet, solHigh, opus, astra],
       runTimeLimitMinutes: 60,
       ciWaitMinutes: 60,
     });
+  });
+
+  it('uses the saved Ladder order for Escalation and keeps notes on their tiers', async () => {
+    agent.script('run', () => done({ status: 'failed', reason: 'needs a stronger tier' }));
+    agent.script('run', succeeds());
+    agent.script('review', () => approve());
+    const ladder = [haiku, { ...sonnet, note: 'Good for TypeScript' }, solLow];
+
+    const { api, seen } = await follow(haiku, merged, (api) => api.updateSettings({ ladder }));
+
+    expect((await api.getSettings()).ladder).toEqual(ladder);
+    expect(seen.filter((ticket) => ticket.state === 'running').map((ticket) => ticket.tier)).toEqual([haiku, sonnet]);
+    expect(seen.find((ticket) => ticket.state === 'reviewing')?.reviewTier).toEqual(solLow);
+  });
+
+  it('uses the saved Ladder order to route off a disconnected Agent', async () => {
+    agent = new FakeAgentRunner({ agents: ['claude'] });
+    agent.script('run', hang);
+    const { seen } = await follow(solLow, (ticket) => ticket.state === 'running',
+      (api) => api.updateSettings({ ladder: [solLow, opus, sonnet] }));
+    expect(seen.at(-1)?.tier).toEqual(opus);
+  });
+
+  it('validates and persists settings through the unified endpoint and shares the legacy parallel limits', async () => {
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    await api.updateParallelLimits({ claude: 3 });
+    const before = await api.getSettings();
+    expect(before.parallelLimits).toEqual({ claude: 3, codex: 2 });
+
+    for (const change of [
+      { parallelLimits: { claude: 0 } },
+      { ladder: [haiku, haiku] },
+      { logRetentionDays: -1 },
+      { notifications: { mergeCheckpoint: 'off' } },
+      { repoSettings: { [repo.id]: { autoMerge: 'off' } } },
+    ]) {
+      const response = await servers.at(-1)!.app.request('/api/settings', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...change, ciWaitMinutes: 5 }),
+      });
+      expect(response.status).toBe(400);
+      expect(await api.getSettings()).toEqual(before);
+    }
+
+    const saved = await api.updateSettings({
+      parallelLimits: { codex: 4 },
+      logRetentionDays: 14,
+      notifications: { mergeCheckpoint: false },
+      repoSettings: { [repo.id]: { autoMerge: false } },
+    });
+    expect(saved).toMatchObject({
+      parallelLimits: { claude: 3, codex: 4 },
+      logRetentionDays: 14,
+      notifications: { mergeCheckpoint: false, handback: true },
+      repoSettings: { [repo.id]: { autoMerge: false, advisoryReview: true } },
+    });
+    expect(await api.getParallelLimits()).toEqual(saved.parallelLimits);
+    await servers.pop()!.close();
+    expect(await start().getSettings()).toEqual(saved);
+  });
+
+  it('reports the last GitHub poll, occupied slots and data folder bytes', async () => {
+    agent.script('run', hang);
+    const { api } = await follow(haiku, (ticket) => ticket.state === 'running');
+    const duringRun = await api.getSystem();
+    expect(duringRun).toMatchObject({
+      github: 'not-polled',
+      lastPollAt: null,
+      slotsInUse: { claude: 1, codex: 0 },
+    });
+
+    clock.advance(30_000);
+    await expect.poll(async () => (await api.getSystem()).lastPollAt).toBe('2026-01-01T09:00:30.000Z');
+    await expect.poll(() => agent.calls.length).toBe(1);
+    const before = await api.getSystem();
+    expect(before.github).toBe('reachable');
+    writeFileSync(join(root, 'data', 'health-fixture.txt'), '12345');
+    expect((await api.getSystem()).dataFolderBytes).toBe(before.dataFolderBytes! + 5);
+
+    github.failNext('detectChanges');
+    clock.advance(30_000);
+    await expect.poll(async () => (await api.getSystem()).github).toBe('poll-failed');
+    expect((await api.getSystem()).lastPollAt).toBe('2026-01-01T09:01:00.000Z');
+  });
+
+  it('sends an approved Two-way Ticket to the merge Checkpoint when auto-merge is disabled', async () => {
+    agent.script('run', succeeds());
+    agent.script('review', () => approve());
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    await api.updateSettings({ repoSettings: { [repo.id]: { autoMerge: false } } });
+    const events = await api.events();
+    await events.next();
+    const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 7, tier: haiku, door: 'two-way' });
+    const seen = await collect(events, ticket.id, (t) => t.state === 'awaiting-merge' || t.state === 'merged');
+    expect(seen.at(-1)?.state).toBe('awaiting-merge');
+  });
+
+  it('honors advisory Review and merge Checkpoint notification switches', async () => {
+    agent.script('run', succeeds());
+    agent.script('review', () => approve());
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    await api.updateSettings({
+      repoSettings: { [repo.id]: { advisoryReview: false } },
+      notifications: { mergeCheckpoint: false },
+    });
+    const events = await api.events();
+    await events.next();
+    const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 7, tier: haiku, door: 'one-way' });
+    await collect(events, ticket.id, (t) => t.state === 'awaiting-merge');
+    expect((await api.getTicket(ticket.id)).reviews).toEqual([]);
+    expect(notifier.sent).toEqual([]);
   });
 
   it('starts a fresh Run one Model Tier up when the Agent reports failed', async () => {
