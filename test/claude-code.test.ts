@@ -3,7 +3,7 @@
 // smoke test in docs/smoke-test-claude-code.md.
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { reviewOutcomeSchema, runOutcomeSchema } from '../src/server/agent-runner.ts';
+import { planOutcomeSchema, reviewOutcomeSchema, runOutcomeSchema } from '../src/server/agent-runner.ts';
 import { join } from 'node:path';
 import type { RunMode } from '../src/server/agent-runner.ts';
 import { agentResultSchema, buildClaudeArgs, buildClaudeEnv, ClaudeStream } from '../src/server/claude-code.ts';
@@ -202,6 +202,61 @@ describe('ClaudeStream: the final result becomes a RunResult', () => {
     stream.push(resultLine({ structured_output: doneRun }));
     expect(stream.end({ code: 0, signal: null })).toMatchObject({ status: 'done', door: 'two-way' });
   });
+
+  const draft = {
+    spec: { title: 'Dark mode', body: 'Add a dark theme.' },
+    tickets: [{
+      key: 'T1', title: 'Theme tokens', body: 'Define tokens.', tier: { agent: 'claude', model: 'sonnet', effort: 'medium' },
+      tierReason: 'Small, well-defined change.', door: 'two-way', blockedBy: [],
+    }],
+  };
+
+  it("maps a Planner turn's structured output, with the session id it ran in", () => {
+    const stream = new ClaudeStream('plan');
+    const questions = [{ question: 'Follow the OS setting?', recommended: 'Yes' }];
+    stream.push(resultLine({ session_id: 'sess-7', structured_output: { message: 'Round one.', questions, draft: null } }));
+    const result = stream.end();
+    expect(result).toEqual({
+      kind: 'plan',
+      sessionId: 'sess-7',
+      message: 'Round one.',
+      questions,
+      draft: null,
+      usage: { inputTokens: 2000, outputTokens: 450, costUsd: 0.42 },
+    });
+    expect(planOutcomeSchema.parse(result)).toEqual(result);
+  });
+
+  it('maps a Planner draft round', () => {
+    const stream = new ClaudeStream('plan');
+    stream.push(resultLine({ structured_output: { message: 'Here is the draft.', questions: [], draft } }));
+    expect(stream.end()).toMatchObject({ kind: 'plan', sessionId: 's1', questions: [], draft });
+  });
+
+  it('fails a Planner turn that ends without a structured result, saying why', () => {
+    const stream = new ClaudeStream('plan');
+    stream.push(resultLine({ subtype: 'error_max_turns', is_error: true, result: '' }));
+    expect(() => stream.end()).toThrow('Claude Code ended without a structured result (error_max_turns)');
+  });
+
+  it('fails a Planner turn whose result carries no session id', () => {
+    const stream = new ClaudeStream('plan');
+    stream.push(resultLine({ session_id: undefined, structured_output: { message: 'Hi', questions: [], draft } }));
+    expect(() => stream.end()).toThrow(/session id/);
+  });
+
+  it('keeps the last Planner result when another turn follows a failed one', () => {
+    const stream = new ClaudeStream('plan');
+    stream.push(resultLine({ subtype: 'error_during_execution', is_error: true }));
+    stream.push(resultLine({ session_id: 'sess-8', structured_output: { message: 'Draft.', questions: [], draft } }));
+    expect(stream.end()).toMatchObject({ kind: 'plan', sessionId: 'sess-8' });
+  });
+
+  it('reports no Planner result when the process exits non-zero after one', () => {
+    const stream = new ClaudeStream('plan');
+    stream.push(resultLine({ structured_output: { message: 'Draft.', questions: [], draft } }));
+    expect(stream.end({ code: 1, signal: null })).toBeUndefined();
+  });
 });
 
 describe('agentResultSchema: what the Agent is asked to fill', () => {
@@ -215,6 +270,12 @@ describe('agentResultSchema: what the Agent is asked to fill', () => {
   it('works for the Review schema too', () => {
     const schema = agentResultSchema(z.toJSONSchema(reviewOutcomeSchema) as Record<string, unknown>);
     expect(schema.required).toEqual(['verdict', 'findings', 'door']);
+  });
+
+  it('drops the session id from the Planner schema, which the adapter reads from the stream', () => {
+    const schema = agentResultSchema(z.toJSONSchema(planOutcomeSchema) as Record<string, unknown>);
+    expect(Object.keys(schema.properties as object)).toEqual(['message', 'questions', 'draft']);
+    expect(schema.required).toEqual(['message', 'questions', 'draft']);
   });
 });
 
@@ -525,6 +586,21 @@ describe('buildClaudeArgs: how claude -p is started', () => {
         deny: ['Edit', 'Write', 'NotebookEdit', 'Bash', 'PowerShell'],
       });
     }
+  });
+
+  it('resumes the earlier session when asked, and starts a fresh one otherwise', () => {
+    expect(flag(buildClaudeArgs({ ...req('plan'), resumeSessionId: 'sess-7' }), '--resume')).toBe('sess-7');
+    for (const mode of ['run', 'review', 'plan'] as const) {
+      expect(buildClaudeArgs(req(mode))).not.toContain('--resume');
+    }
+  });
+
+  it('keeps a resumed Planner turn read-only', () => {
+    const args = buildClaudeArgs({ ...req('plan'), resumeSessionId: 'sess-7' });
+    expect(flag(args, '--permission-mode')).toBe('dontAsk');
+    expect(flag(args, '--tools')).toBe('Read,Grep,Glob');
+    expect(flag(args, '--setting-sources')).toBe('');
+    expect(permissions(args)).toEqual({ allow: [], deny: ['Edit', 'Write', 'NotebookEdit', 'Bash', 'PowerShell'] });
   });
 
   it('stops ambient settings, hooks and MCP servers from widening Reviews and the Planner', () => {
