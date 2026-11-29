@@ -59,6 +59,7 @@ export class FakeGitHub implements GitHub {
   private issueLookupStarted: (() => void) | null = null;
   private issueHolds: (Hold & { key: string; skip: number })[] = [];
   private createHold: (Hold & { number?: number }) | undefined;
+  private loseCreateIssueAfter: number | null = null;
   private readRepoHolds = new Map<string, Hold>();
 
   // Holds issue lookups until release(); `started` resolves when one is waiting.
@@ -173,6 +174,13 @@ export class FakeGitHub implements GitHub {
     return { arrived: arrival.promise.then(() => hold.number!), release: () => release.resolve() };
   }
 
+  // GitHub creates an issue but its answer never arrives (a timeout, a dropped
+  // connection, or the process dying first): createIssue throws after the issue
+  // exists. `skip` lets that many creates answer first.
+  loseCreateIssueResponse({ skip = 0 } = {}): void {
+    this.loseCreateIssueAfter = skip;
+  }
+
   // Delays the answer to the repo's next readRepo until `release()`: the snapshot is
   // what GitHub held when the call arrived, so it goes stale while held.
   holdReadRepo(owner: string, name: string) {
@@ -246,7 +254,17 @@ export class FakeGitHub implements GitHub {
     const number = repo.nextIssueNumber++;
     repo.issues.set(number, { ...issue, labels: [...(issue.labels ?? [])], parent: null, number, state: 'open' });
     repo.version++;
+    if (this.loseCreateIssueAfter !== null && this.loseCreateIssueAfter-- === 0) {
+      this.loseCreateIssueAfter = null;
+      throw new Error('GitHub createIssue timed out');
+    }
     return { owner, name, number };
+  }
+
+  async findIssueByMarker({ owner, name }: Omit<IssueRef, 'number'>, marker: string): Promise<IssueRef | null> {
+    this.record('findIssueByMarker', owner, name);
+    const found = [...this.repo(owner, name).issues.values()].find((issue) => issue.body.includes(marker));
+    return found ? { owner, name, number: found.number } : null;
   }
 
   failNextSubIssue(): void {

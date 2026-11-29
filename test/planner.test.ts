@@ -36,6 +36,11 @@ const draft: PlanDraft = {
   ],
 };
 
+// An issue as GitHub renders it: HTML comments, like the Plan marker, are hidden.
+function visible<T extends { body: string }>(issue: T): T {
+  return { ...issue, body: issue.body.replace(/\s*<!--[\s\S]*?-->\s*/g, '') };
+}
+
 describe('the Planner interview', () => {
   let root: string;
   let dataDir: string;
@@ -467,12 +472,12 @@ describe('the Planner interview', () => {
     const [first, second] = approved.tickets;
     expect(approved).toMatchObject({ spec: { owner: 'acme', name: 'widgets', number: 1000 } });
     const spec = 1000;
-    expect(github.issue('acme', 'widgets', spec)).toMatchObject(draft.spec);
+    expect(visible(github.issue('acme', 'widgets', spec)!)).toMatchObject(draft.spec);
     expect(github.subIssues('acme', 'widgets', spec)).toEqual([first!.issueNumber, second!.issueNumber]);
-    expect(github.issue('acme', 'widgets', first!.issueNumber)).toMatchObject({
+    expect(visible(github.issue('acme', 'widgets', first!.issueNumber)!)).toMatchObject({
       title: 'Add hello.txt', body: 'Write hello.txt.', labels: ['model:claude:haiku/medium', 'door:two-way'],
     });
-    expect(github.issue('acme', 'widgets', second!.issueNumber)).toMatchObject({
+    expect(visible(github.issue('acme', 'widgets', second!.issueNumber)!)).toMatchObject({
       title: 'Link the greeting', body: 'Add a link.', labels: ['model:codex:gpt-6.2-sol/low', 'door:one-way'],
     });
     expect(await github.getBlockers('acme', 'widgets', second!.issueNumber)).toEqual([
@@ -519,6 +524,61 @@ describe('the Planner interview', () => {
     expect(approved.spec?.number).toBe(1000);
     expect(approved.tickets.map((t) => t.issueNumber)).toEqual([1001, 1002]);
     expect(github.issueCount('acme', 'widgets')).toBe(3);
+  });
+
+  it('reuses the issue GitHub created when its create response was lost', async () => {
+    agent.script('plan', () => drafted(draft));
+    agent.script('run', (req) => new Promise((_, reject) => {
+      req.signal.throwIfAborted();
+      req.signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+    }));
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    const plan = await api.startPlan({ repoId: repo.id, idea: 'Greet people.' });
+    await settled(events, plan.id);
+    await events.close();
+
+    github.loseCreateIssueResponse();
+    await expect(api.approvePlan(plan.id)).rejects.toThrow(/timed out/);
+    expect(github.issueCount('acme', 'widgets')).toBe(1);
+
+    const approved = await api.approvePlan(plan.id);
+    expect(approved.spec?.number).toBe(1000);
+    expect(approved.tickets.map((t) => t.issueNumber)).toEqual([1001, 1002]);
+    expect(github.issueCount('acme', 'widgets')).toBe(3);
+    expect(github.subIssues('acme', 'widgets', 1000)).toEqual([1001, 1002]);
+  });
+
+  it('reuses a Ticket issue whose create answer was lost, after a restart', async () => {
+    agent.script('plan', () => drafted(draft));
+    agent.script('run', (req) => new Promise((_, reject) => {
+      req.signal.throwIfAborted();
+      req.signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+    }));
+    let api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    const plan = await api.startPlan({ repoId: repo.id, idea: 'Greet people.' });
+    await settled(events, plan.id);
+    await events.close();
+
+    // The Spec and first Ticket are saved; the second Ticket's issue exists on
+    // GitHub but its number never reaches the store before the server restarts.
+    github.loseCreateIssueResponse({ skip: 2 });
+    await expect(api.approvePlan(plan.id)).rejects.toThrow(/timed out/);
+    expect(github.issueCount('acme', 'widgets')).toBe(3);
+    for (const server of servers.splice(0)) await server.close();
+
+    api = start();
+    const approved = await api.approvePlan(plan.id);
+    expect(approved.spec?.number).toBe(1000);
+    expect(approved.tickets.map((t) => t.issueNumber)).toEqual([1001, 1002]);
+    expect(github.issueCount('acme', 'widgets')).toBe(3);
+    expect(github.subIssues('acme', 'widgets', 1000)).toEqual([1001, 1002]);
+    expect(await github.getBlockers('acme', 'widgets', 1002)).toEqual([
+      { owner: 'acme', name: 'widgets', number: 1001, merged: false },
+    ]);
   });
 
   it('marks a turn failed when the Planner crashes, and a reply retries it', async () => {

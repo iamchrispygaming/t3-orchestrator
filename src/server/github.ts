@@ -43,6 +43,11 @@ export interface GitHub {
   getRepo(owner: string, name: string): Promise<RepoInfo>;
   getIssue(owner: string, name: string, number: number): Promise<Issue>;
   createIssue(repo: Omit<IssueRef, 'number'>, issue: NewIssue): Promise<IssueRef>;
+  // The issue (open or closed) whose body contains `marker`, or null. Plan publication
+  // looks a hidden marker up before each create, so a create whose answer was lost,
+  // or a crash before the answer was saved, never makes the issue twice. It must see
+  // an issue created moments ago, so not the eventually consistent search API.
+  findIssueByMarker(repo: Omit<IssueRef, 'number'>, marker: string): Promise<IssueRef | null>;
   // Relationship writes are idempotent so a partially published Plan can be retried.
   addSubIssue(parent: IssueRef, child: IssueRef): Promise<void>;
   addBlocker(blocked: IssueRef, blocker: IssueRef): Promise<void>;
