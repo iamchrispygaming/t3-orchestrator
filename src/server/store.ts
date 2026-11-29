@@ -167,8 +167,9 @@ const SELECT_TICKETS = `SELECT t.*, r.owner || '/' || r.name AS repo
 
 // `publishedHead`: the commit the Orchestrator last pushed to the Ticket's branch.
 // How Routing treats a Ticket's next Run despite quota: 'same-tier' after a quota hit
-// mid-Run (wait for this Agent and resume its worktree); a manual resume overrides the wait.
-export type QuotaHold = 'same-tier' | 'override' | 'override-same-tier';
+// mid-Run (resume its worktree), or 'restart' after a server stop (start fresh).
+// A manual resume overrides the wait.
+export type QuotaHold = 'same-tier' | 'restart' | 'override' | 'override-same-tier';
 
 export type StoredTicket = Ticket & {
   body: string;
@@ -422,6 +423,20 @@ export class Store {
 
   hasRun(ticketId: number): boolean {
     return this.db.prepare('SELECT 1 FROM runs WHERE ticket_id = ? LIMIT 1').get(ticketId) !== undefined;
+  }
+
+  recoverInterruptedRuns(now: Date): void {
+    this.transaction(() => {
+      this.db.prepare(
+        `UPDATE runs SET ended_at = ?, outcome = 'interrupted', reason = ?
+         WHERE ended_at IS NULL AND ticket_id IN (SELECT id FROM tickets WHERE state = 'running')`,
+      ).run(now.toISOString(), 'The Orchestrator stopped during the Run');
+      // Also recover a slot reserved before its Run record could be created.
+      this.db.prepare(
+        `UPDATE tickets SET state = 'ready', quota_hold = COALESCE(quota_hold, 'restart')
+         WHERE state = 'running'`,
+      ).run();
+    });
   }
 
   startRun(ticketId: number, tier: ModelTier, startedAt: Date): number {

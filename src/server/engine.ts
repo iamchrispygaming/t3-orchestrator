@@ -512,8 +512,9 @@ export class Engine {
     return this.settings();
   }
 
-  // At startup: arms the quota timers and resumes Tickets whose quota freed while the server was down.
+  // Recover before the quota wake-up dispatches the Ready queue.
   start(): void {
+    this.deps.store.recoverInterruptedRuns(this.deps.clock.now());
     this.quota.start();
     this.quotaFreed();
   }
@@ -585,12 +586,12 @@ export class Engine {
   // Routing at run time: the Ticket's own Model Tier, unless its Agent is near its
   // quota limit; then the other Agent's next more capable tier on the Ladder. None
   // that can start (that Agent is near its limit too, or there is no tier above): Paused.
-  // A Run its quota cut short waits for that Agent and reruns at the same tier.
+  // An interrupted Run waits for its own Agent and reruns at the same tier.
   private route(ticket: StoredTicket): ModelTier | undefined {
     if (ticket.quotaHold === 'override' || ticket.quotaHold === 'override-same-tier' || !this.quota.nearLimit(ticket.tier.agent)) {
       return ticket.tier;
     }
-    if (ticket.quotaHold === 'same-tier' || this.fixUps.has(ticket.id)) return undefined;
+    if (ticket.quotaHold === 'same-tier' || ticket.quotaHold === 'restart' || this.fixUps.has(ticket.id)) return undefined;
     const other = nextTierOf(this.settings().ladder, ticket.tier, otherAgent(ticket.tier.agent));
     return other && !this.quota.nearLimit(other.agent) ? other : undefined;
   }
@@ -666,7 +667,7 @@ export class Engine {
     if (store.getTicket(id)!.state === 'merged') return;
     switch (end.kind) {
       case 'stopped':
-        return; // the Run record stays open; restart recovery (#34) redoes it at the same tier
+        return; // startup records the interruption and redoes the Run
       case 'not-a-failure':
         // Back in the queue at the same Model Tier: the next schedule() picks it up.
         // Not started again from here, so a lasting GitHub error can't spin.
@@ -725,6 +726,7 @@ export class Engine {
     let runId: number;
     let agentEnd: AgentEnd<RunOutcome>;
     const canStart = () => {
+      if (this.stopping.signal.aborted) return false;
       const route = this.route(store.getTicket(id)!);
       return route !== undefined && tierLabel(route) === tierLabel(ticket.tier);
     };
@@ -747,6 +749,7 @@ export class Engine {
       }
       // Quota may have changed while the worktree was prepared: decide again before the
       // Agent starts. The worktree stays as it is; nothing has run in it.
+      if (this.stopping.signal.aborted) return { kind: 'stopped' };
       if (!folders || !canStart()) return { kind: 'requeue' };
       if (firstRun) {
         // The tier is decided only now, so an edit made during worktree setup still counts.
@@ -770,8 +773,10 @@ export class Engine {
       const instructions = fixUp
         ? `${runInstructions(ticket, null)}\n\n## Review feedback\n\n${fixUp.findings}\n\nAddress these findings on the current branch and commit the fix.`
         : runInstructions(ticket, store.lastFailureNote(id));
-      store.updateTicket(id, { quotaHold: null }); // the override and the hold cover one start only
-      runId = store.startRun(id, ticket.tier, clock.now());
+      runId = store.transaction(() => {
+        store.updateTicket(id, { quotaHold: null }); // the override and the hold cover one start only
+        return store.startRun(id, ticket.tier, clock.now());
+      });
       this.emit(id);
       agentEnd = await this.runAgent('run', id, ticket.tier, folders, runOutcomeSchema, instructions, runTimeLimitMinutes);
     } finally {
