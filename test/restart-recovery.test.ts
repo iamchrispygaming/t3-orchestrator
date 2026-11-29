@@ -314,3 +314,45 @@ it('keeps Awaiting merge, Handback and Paused Tickets and their worktrees across
   expect(await details()).toEqual(before);
   expect(worktrees.map((cwd) => git(cwd, 'show', 'HEAD:work.txt'))).toEqual(['awaiting merge', 'handed back', 'paused']);
 });
+
+it('restarts a stopped Review on the same PR head and Model Tier', async () => {
+  github.addIssue('acme', 'widgets', { number: 1, title: 'Ticket 1', body: 'Complete the work.' });
+  agent.script('run', (req) => {
+    commitFile(req.cwd, 'reviewed.txt', 'ready for review\n', 'Complete the work');
+    return done();
+  });
+  let head = '';
+  const reviewerStarted = Promise.withResolvers<void>();
+  agent.script('review', (req) => {
+    head = git(req.cwd, 'rev-parse', 'HEAD');
+    reviewerStarted.resolve();
+    return hang(req);
+  });
+  agent.script('review', (req) => {
+    expect(git(req.cwd, 'rev-parse', 'HEAD')).toBe(head);
+    expect(req.instructions).toContain(head);
+    return approve();
+  });
+
+  const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+  const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 1, tier, door: 'two-way' });
+  await untilEvent((event) =>
+    event.type === 'output' && event.ticketId === ticket.id && event.text === 'fake review started',
+  );
+  await reviewerStarted.promise;
+  const before = await api.getTicket(ticket.id);
+  expect(before.state).toBe('reviewing');
+  expect(before.reviews).toHaveLength(1);
+  await api.updateSettings({ ladder: [tier, { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }] });
+  await stop();
+
+  await start();
+  await expect.poll(async () => (await api.getTicket(ticket.id)).state, { timeout: 10_000 }).toBe('merged');
+  const after = await api.getTicket(ticket.id);
+  expect(after.runs).toEqual(before.runs);
+  expect(after.prNumber).toBe(before.prNumber);
+  expect(after.reviews).toHaveLength(2);
+  expect(after.reviews[0]).toMatchObject({ endedAt: expect.any(String), verdict: null });
+  expect(after.reviews[1]).toMatchObject({ tier: before.reviews[0]!.tier, verdict: 'approve' });
+  expect(github.pulls('acme', 'widgets')[0]?.comments).toHaveLength(1);
+});

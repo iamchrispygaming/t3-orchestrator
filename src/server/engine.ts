@@ -41,7 +41,7 @@ import { doorFromLabels, tierFromLabels } from './labels.ts';
 import { DEFAULT_ESCALATION_SETTINGS, nextTier, nextTierOf, otherAgent, reviewerTier, tierLabel } from './ladder.ts';
 import type { Notifier } from './notifier.ts';
 import { Quota } from './quota.ts';
-import type { Store, StoredTicket } from './store.ts';
+import type { ReviewContext, Store, StoredTicket } from './store.ts';
 import { priced } from './usage.ts';
 import { BranchMoved, RepoWorkspace, type TicketFolders } from './workspace.ts';
 
@@ -113,6 +113,7 @@ function publicTicket({
   pausedFrom: _pausedFrom,
   quotaHold: _quotaHold,
   fixUp: _fixUp,
+  reviewContext: _reviewContext,
   ...ticket
 }: StoredTicket): Ticket {
   return ticket;
@@ -516,9 +517,26 @@ export class Engine {
 
   // Recover before the quota wake-up dispatches the Ready queue.
   start(): void {
-    this.deps.store.recoverInterruptedRuns(this.deps.clock.now());
+    const { store, clock } = this.deps;
+    store.recoverInterruptedRuns(clock.now());
     this.quota.start();
+    for (const ticket of store.reviewingTickets()) {
+      const context = ticket.reviewContext ?? this.legacyReviewContext(ticket);
+      store.interruptOpenReviews(ticket.id, clock.now());
+      if (context) {
+        this.track(this.review(ticket, store.getTargetRepo(ticket.repoId)!, context));
+      } else {
+        this.awaitMerge(ticket, "Review couldn't run");
+      }
+    }
     this.quotaFreed();
+  }
+
+  private legacyReviewContext(ticket: StoredTicket): ReviewContext | undefined {
+    const { runId, tier } = this.deps.store.legacyReviewInfo(ticket.id);
+    const reviewer = tier ?? reviewerTier(this.settings().ladder, ticket.tier);
+    if (!reviewer || runId === undefined || ticket.prNumber === null || !ticket.publishedHead) return;
+    return { tier: reviewer, runId, prNumber: ticket.prNumber, head: ticket.publishedHead, runDoor: 'unclear' };
   }
 
   // Stops in-flight Runs and waits for them to wind down.
@@ -691,7 +709,14 @@ export class Engine {
         this.emit(id);
         return;
       case 'succeeded':
-        await this.review(ticket, repo, end);
+        const reviewer = reviewerTier(this.settings().ladder, ticket.tier);
+        if (!reviewer) {
+          this.awaitMerge(ticket, "Review couldn't run");
+          return;
+        }
+        await this.review(ticket, repo, {
+          tier: reviewer, runId: end.runId, prNumber: end.prNumber, head: end.head, runDoor: end.run.door,
+        });
     }
   }
 
@@ -971,27 +996,24 @@ export class Engine {
     this.deps.notifier.notify({ title, body: `${ticket.repo} #${ticket.issueNumber}: ${ticket.title}` });
   }
 
-  private async review(ticket: StoredTicket, repo: TargetRepo, success: Extract<RunEnd, { kind: 'succeeded' }>): Promise<void> {
+  private async review(ticket: StoredTicket, repo: TargetRepo, context: ReviewContext): Promise<void> {
     const { store, github, clock, log } = this.deps;
     const { id } = ticket;
-    const { head, run, runId, prNumber } = success;
+    const { head, runDoor, runId, prNumber, tier } = context;
     const workspace = new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name);
-    const { ladder, runTimeLimitMinutes } = this.settings();
-    const tier = reviewerTier(ladder, ticket.tier);
+    const { runTimeLimitMinutes } = this.settings();
     const afterFixUp = ticket.fixUp !== null;
 
-    this.setState(id, 'reviewing');
-    if (!tier) {
-      this.awaitMerge(ticket, "Review couldn't run");
-      return;
-    }
+    store.beginReview(id, context);
+    this.emit(id);
     for (let broken = 0; broken < 2;) {
       if (!(await this.acquireReviewSlot(tier.agent))) return;
       let reviewId: number | undefined;
       let end: AgentEnd<z.infer<typeof reviewOutcomeSchema>> | undefined;
       try {
+        if (store.getTicket(id)!.state !== 'reviewing') return;
         end = await workspace.withReviewCheckout(ticket.issueNumber, head, repo.defaultBranch, async (folders, base) => {
-          if (this.stopping.signal.aborted || this.quota.nearLimit(tier.agent)) return;
+          if (this.stopping.signal.aborted || this.quota.nearLimit(tier.agent) || store.getTicket(id)!.state !== 'reviewing') return;
           reviewId = store.startReview(id, tier, clock.now());
           this.emit(id);
           return this.runAgent(
@@ -1006,6 +1028,7 @@ export class Engine {
         this.freeSlot(tier.agent);
       }
       if (this.stopping.signal.aborted || end?.kind === 'stopped') return;
+      if (!end && store.getTicket(id)!.state !== 'reviewing') return;
       if (!end) continue; // Quota changed while the checkout was being prepared.
       reviewId ??= store.startReview(id, tier, clock.now());
       if (end.usage) store.recordReviewUsage(reviewId, priced(tier, end.usage));
@@ -1024,7 +1047,7 @@ export class Engine {
       try {
         await github.commentOnPullRequest(repo.owner, repo.name, prNumber,
           `**Review at \`${head}\`** · ${tierLabel(tier)} · ${verdict}\n\n${findings}`);
-        if (this.stopping.signal.aborted) return;
+        if (this.stopping.signal.aborted || store.getTicket(id)!.state !== 'reviewing') return;
         if (review.verdict === 'changes-needed') {
           if (afterFixUp) {
             const reason = `Review requested changes again: ${findings}`;
@@ -1035,14 +1058,14 @@ export class Engine {
             this.emit(id);
             this.schedule();
           }
-        } else if (mostCautious(run.door, review.door) === 'two-way') {
+        } else if (mostCautious(runDoor, review.door) === 'two-way') {
           await this.decideMerge(id, prNumber);
         } else {
           this.awaitMerge(ticket, 'Awaiting merge');
         }
       } catch (error) {
         log('Could not publish the Review findings or merge the pull request', error);
-        this.awaitMerge(ticket, 'Awaiting merge');
+        if (store.getTicket(id)!.state === 'reviewing') this.awaitMerge(ticket, 'Awaiting merge');
       }
       return;
     }

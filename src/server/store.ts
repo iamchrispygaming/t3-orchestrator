@@ -142,6 +142,7 @@ const migrations: string[] = [
    ALTER TABLE tickets ADD COLUMN paused_from TEXT;
    ALTER TABLE tickets ADD COLUMN quota_hold TEXT;`,
   `ALTER TABLE tickets ADD COLUMN fix_up TEXT;`,
+  `ALTER TABLE tickets ADD COLUMN review_context TEXT;`,
 ];
 
 // Run outcomes that are not failures: the next Run's instructions skip past them
@@ -154,7 +155,7 @@ export type StoredApprovedPlan = { id: number; repoId: number; approvedAt: strin
 
 export type NewTicket = Omit<
   StoredTicket,
-  'id' | 'repo' | 'prNumber' | 'handbackReason' | 'publishedHead' | 'pausedFrom' | 'quotaHold' | 'fixUp'
+  'id' | 'repo' | 'prNumber' | 'handbackReason' | 'publishedHead' | 'pausedFrom' | 'quotaHold' | 'fixUp' | 'reviewContext'
 > & {
   planId: number;
   planPosition: number;
@@ -174,12 +175,21 @@ export type QuotaHold = 'same-tier' | 'restart' | 'override' | 'override-same-ti
 
 type FixUp = { head: string; findings: string };
 
+export type ReviewContext = {
+  tier: ModelTier;
+  runDoor: Door | 'unclear';
+  runId: number;
+  prNumber: number;
+  head: string;
+};
+
 export type StoredTicket = Ticket & {
   body: string;
   publishedHead: string | null;
   pausedFrom: TicketState | null;
   quotaHold: QuotaHold | null;
   fixUp: FixUp | null;
+  reviewContext: ReviewContext | null;
 };
 
 // One Run's or Review's usage, with its Cost when it could be priced.
@@ -410,7 +420,9 @@ export class Store {
       fixUp?: FixUp | null;
     },
   ): void {
-    if (change.state !== undefined) this.db.prepare('UPDATE tickets SET state = ? WHERE id = ?').run(change.state, id);
+    if (change.state !== undefined) {
+      this.db.prepare('UPDATE tickets SET state = ?, review_context = NULL WHERE id = ?').run(change.state, id);
+    }
     if (change.pausedFrom !== undefined) this.db.prepare('UPDATE tickets SET paused_from = ? WHERE id = ?').run(change.pausedFrom, id);
     if (change.quotaHold !== undefined) this.db.prepare('UPDATE tickets SET quota_hold = ? WHERE id = ?').run(change.quotaHold, id);
     if (change.fixUp !== undefined) {
@@ -538,6 +550,34 @@ export class Store {
       outcome: (r.outcome ?? null) as RunRecord['outcome'],
       reason: r.outcome == null || r.outcome === 'done' || !r.reason ? null : String(r.reason),
     }));
+  }
+
+  reviewingTickets(): StoredTicket[] {
+    const rows = this.db.prepare(
+      `${SELECT_TICKETS} WHERE t.state = 'reviewing' AND r.removing_since IS NULL AND r.removed_at IS NULL ORDER BY t.id`,
+    ).all() as Row[];
+    return rows.map(toTicket);
+  }
+
+  beginReview(ticketId: number, context: ReviewContext): void {
+    this.db.prepare("UPDATE tickets SET state = 'reviewing', review_context = ? WHERE id = ?")
+      .run(JSON.stringify(context), ticketId);
+  }
+
+  // Older databases kept the Run's door call and the Review context only in memory.
+  legacyReviewInfo(ticketId: number): { runId: number | undefined; tier: ModelTier | undefined } {
+    const run = this.db.prepare(
+      "SELECT id FROM runs WHERE ticket_id = ? AND outcome = 'done' ORDER BY id DESC LIMIT 1",
+    ).get(ticketId) as { id: number } | undefined;
+    const review = this.db.prepare(
+      'SELECT tier FROM reviews WHERE ticket_id = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1',
+    ).get(ticketId) as { tier: string } | undefined;
+    return { runId: run?.id, tier: review && (JSON.parse(review.tier) as ModelTier) };
+  }
+
+  interruptOpenReviews(ticketId: number, now: Date): void {
+    this.db.prepare('UPDATE reviews SET ended_at = ?, findings = ? WHERE ticket_id = ? AND ended_at IS NULL')
+      .run(now.toISOString(), 'The Orchestrator stopped during the Review', ticketId);
   }
 
   startReview(ticketId: number, tier: ModelTier, startedAt: Date): number {
@@ -692,5 +732,6 @@ function toTicket(row: Row): StoredTicket {
     pausedFrom: row.paused_from == null ? null : (String(row.paused_from) as TicketState),
     quotaHold: row.quota_hold == null ? null : (String(row.quota_hold) as QuotaHold),
     fixUp: row.fix_up == null ? null : (JSON.parse(String(row.fix_up)) as FixUp),
+    reviewContext: row.review_context == null ? null : (JSON.parse(String(row.review_context)) as ReviewContext),
   };
 }
