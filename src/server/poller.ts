@@ -1,6 +1,7 @@
 // Follows every Target Repo on GitHub by polling: no webhooks, since a local app
 // has no public endpoint. Each poll sends one cheap change probe per repo, and
 // only a repo that changed gets the one structured read the engine reconciles.
+import type { SystemStatus } from '../shared/api.ts';
 import type { Clock } from './clock.ts';
 import type { Engine } from './engine.ts';
 import type { GitHub } from './github.ts';
@@ -14,6 +15,10 @@ export class GitHubPoller {
   private cancelTimer: (() => void) | null = null;
   private current: Promise<void> | null = null;
   private stopped = false;
+  private health: Pick<SystemStatus, 'github' | 'lastPollAt'> = {
+    github: 'not-polled',
+    lastPollAt: null,
+  };
   private deps: {
     store: Store;
     github: GitHub;
@@ -37,6 +42,10 @@ export class GitHubPoller {
     await this.current;
   }
 
+  status(): typeof this.health {
+    return { ...this.health };
+  }
+
   private tick(): void {
     if (this.stopped) return;
     this.cancelTimer = this.deps.clock.setTimer(GITHUB_POLL_INTERVAL_MS, () => this.tick());
@@ -45,8 +54,11 @@ export class GitHubPoller {
   }
 
   private async pollAll(): Promise<void> {
-    const { store, github, engine, log } = this.deps;
-    for (const repo of store.listTargetRepos()) {
+    const { store, github, engine, clock, log } = this.deps;
+    const repos = store.listTargetRepos();
+    if (!repos.length) return;
+    let failed = false;
+    for (const repo of repos) {
       try {
         const probe = await github.detectChanges(repo.owner, repo.name, this.etags.get(repo.id) ?? null);
         if (probe.changed) {
@@ -56,8 +68,10 @@ export class GitHubPoller {
           if (engine.reconcile(repo.id, snapshot, read)) this.etags.set(repo.id, probe.etag);
         }
       } catch (error) {
+        failed = true;
         log(`Polling ${repo.owner}/${repo.name} failed`, error);
       }
     }
+    this.health = { github: failed ? 'poll-failed' : 'reachable', lastPollAt: clock.now().toISOString() };
   }
 }

@@ -14,17 +14,17 @@ import {
   registerTicketRequestSchema,
   replyToPlanRequestSchema,
   settingsSchema,
+  systemStatusSchema,
   retryTicketRequestSchema,
   startPlanRequestSchema,
   updateParallelLimitsRequestSchema,
   type ServerEvent,
-  type SystemStatus,
   updateSettingsRequestSchema,
   type TicketDetail,
 } from '../shared/api.ts';
 import type { AgentRunner, RunEvent } from './agent-runner.ts';
 import { systemClock, type Clock } from './clock.ts';
-import { resolveDataFolder } from './data-folder.ts';
+import { dataFolderSize, resolveDataFolder } from './data-folder.ts';
 import { Engine, NotFound, Refused } from './engine.ts';
 import { GhNotLoggedIn, type GhAuth } from './gh-auth.ts';
 import type { GitHub } from './github.ts';
@@ -85,6 +85,7 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
   });
   const planner = new Planner({
     store,
+    ladder: () => engine.settings().ladder,
     approveDraft: (id, repoId, draft) => engine.approveDraft(id, repoId, draft),
     agentRunner: deps.agentRunner,
     clock,
@@ -129,11 +130,17 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     return c.json({ error: error.message }, 500);
   });
 
-  app.get('/api/system', (c) => {
-    const status: SystemStatus = {
+  app.get('/api/system', async (c) => {
+    const dataFolderBytes = await dataFolderSize(dataFolder).catch((error) => {
+      log('Could not measure the data folder', error);
+      return null;
+    });
+    return c.json(systemStatusSchema.parse({
       agents: agentSchema.options.map((agent) => ({ agent, connected: deps.agentRunner.agents.includes(agent) })),
-    };
-    return c.json(status);
+      slotsInUse: engine.slotUsage(),
+      ...poller.status(),
+      dataFolderBytes,
+    }));
   });
 
   app.get('/api/repos', (c) => c.json(engine.targetRepos()));
@@ -198,7 +205,14 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     return c.json(detail);
   });
 
-  const settings = () => settingsSchema.parse({ plannerTier: planner.plannerTier(), ...engine.settings() });
+  const settings = () => settingsSchema.parse({
+    plannerTier: planner.plannerTier(),
+    ...engine.settings(),
+    parallelLimits: store.parallelLimits(),
+    logRetentionDays: store.getSetting('logRetentionDays') ?? 30,
+    notifications: store.notificationSettings(),
+    repoSettings: Object.fromEntries(engine.targetRepos().map(({ id }) => [id, store.repoSettings(id)])),
+  });
 
   app.get('/api/settings', (c) => c.json(settings()));
 
@@ -206,9 +220,23 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
   app.put('/api/settings', async (c) => {
     const req = await parseBody(c, updateSettingsRequestSchema);
     if (!req.success) return c.json({ error: req.error.message }, 400);
-    const { plannerTier, ...escalation } = req.data;
-    if (plannerTier) planner.setPlannerTier(plannerTier);
-    engine.updateSettings(escalation);
+    const { plannerTier, parallelLimits, logRetentionDays, notifications, repoSettings, ...escalation } = req.data;
+    const repoChanges = Object.entries(repoSettings ?? {});
+    const activeRepoIds = new Set(engine.targetRepos().map(({ id }) => String(id)));
+    if (repoChanges.some(([id]) => !activeRepoIds.has(id))) {
+      return c.json({ error: 'Settings name an unknown Target Repo' }, 400);
+    }
+    store.transaction(() => {
+      if (plannerTier) planner.setPlannerTier(plannerTier);
+      engine.updateSettings(escalation);
+      if (parallelLimits) store.updateParallelLimits(parallelLimits);
+      if (logRetentionDays !== undefined) store.setSetting('logRetentionDays', logRetentionDays);
+      if (notifications) store.setSetting('notifications', { ...store.notificationSettings(), ...notifications });
+      for (const [id, change] of repoChanges) {
+        store.setSetting(`repoSettings:${id}`, { ...store.repoSettings(Number(id)), ...change });
+      }
+    });
+    if (parallelLimits) engine.settingsChanged();
     return c.json(settings());
   });
 

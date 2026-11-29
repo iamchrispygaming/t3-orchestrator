@@ -83,6 +83,7 @@ describe('the Planner interview', () => {
       return round([{ question: 'Plain text or Markdown?', recommended: 'Plain text.' }]);
     });
     const api = start();
+    await api.updateSettings({ ladder: [{ ...opusHigh, note: 'Use for involved TypeScript work' }] });
     const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
     const events = await api.events();
     expect((await events.next()).type).toBe('snapshot');
@@ -101,6 +102,7 @@ describe('the Planner interview', () => {
     expect(agent.calls).toHaveLength(1);
     expect(agent.calls[0]).toMatchObject({ mode: 'plan', tier: opusHigh });
     expect(agent.calls[0]!.instructions).toContain('Greet people.');
+    expect(agent.calls[0]!.instructions).toContain('Use for involved TypeScript work');
     expect(seenReadme).toBe('# Target Repo');
     expect(git(agent.calls[0]!.cwd, 'rev-parse', 'HEAD')).toBe(git(remote, 'rev-parse', 'main'));
   });
@@ -670,7 +672,7 @@ describe('the Planner interview', () => {
     expect((await settled(events, plan.id)).status).toBe('drafted');
     await events.close();
 
-    expect(agent.calls[2]!.instructions).toBe('Use HTML.\n\nInclude a heading.');
+    expect(agent.calls[2]!.instructions.split('\n\nChoose Ticket Model Tiers')[0]).toBe('Use HTML.\n\nInclude a heading.');
     expect(agent.calls[3]!.resumeSessionId).toBe('planner-1');
     expect(agent.calls[3]!.instructions).toMatch(/Use HTML\.\s+Include a heading\.\s+Just draft it\./);
     expect(agent.calls[3]!.instructions).not.toContain('Greet people.');

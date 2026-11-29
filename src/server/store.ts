@@ -7,11 +7,13 @@ import type {
   Agent,
   Door,
   ModelTier,
+  NotificationSettings,
   ParallelLimits,
   PlanDraft,
   PlanMessage,
   PlanStatus,
   ReviewRecord,
+  RepoSettings,
   RunOutcomeKind,
   RunRecord,
   TargetRepo,
@@ -385,6 +387,24 @@ export class Store {
 
   parallelLimits(): ParallelLimits {
     return { ...defaultParallelLimits, ...(this.getSetting('parallelLimits') as Partial<ParallelLimits> | undefined) };
+  }
+
+  notificationSettings(): NotificationSettings {
+    const stored = this.getSetting('notifications') as Partial<NotificationSettings> | undefined;
+    return {
+      plannerQuestion: true,
+      planDraft: true,
+      mergeCheckpoint: true,
+      handback: true,
+      allPaused: true,
+      systemTrouble: true,
+      ...stored,
+    };
+  }
+
+  repoSettings(repoId: number): RepoSettings {
+    const stored = this.getSetting(`repoSettings:${repoId}`) as Partial<RepoSettings> | undefined;
+    return { autoMerge: true, advisoryReview: true, ...stored };
   }
 
   updateParallelLimits(change: Partial<ParallelLimits>): ParallelLimits {

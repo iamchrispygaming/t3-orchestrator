@@ -393,6 +393,7 @@ export class FakeGitHub implements GitHub {
 
   async detectChanges(owner: string, name: string, etag: string | null): Promise<ChangeProbe> {
     this.record('detectChanges', owner, name);
+    this.maybeFail('detectChanges');
     const current = `"v${this.repo(owner, name).version}"`;
     return { changed: etag !== current, etag: current };
   }

@@ -7,15 +7,16 @@ import type { Agent } from '../shared/api.ts';
 import { api, useLive } from './live.ts';
 import { TicketDrawer } from './TicketDrawer.tsx';
 import { TicketsPage } from './TicketsPage.tsx';
-import { needsYou } from './tickets.ts';
+import { ConfigurationPage } from './ConfigurationPage.tsx';
+import { AGENT_NAMES, needsYou } from './tickets.ts';
 
 const PAGES = [
   { id: 'home', label: 'Home', icon: 'home', comesWith: '#47' },
   { id: 'tickets', label: 'Tickets', icon: 'ticket' },
-  { id: 'agents', label: 'Agents', icon: 'bot', comesWith: '#48' },
+  { id: 'agents', label: 'Agents', icon: 'bot' },
   { id: 'planner', label: 'Planner', icon: 'chat', comesWith: '#49' },
   { id: 'activity', label: 'Activity', icon: 'pulse', comesWith: '#47' },
-  { id: 'settings', label: 'Settings', icon: 'gear', comesWith: '#48' },
+  { id: 'settings', label: 'Settings', icon: 'gear' },
 ] as const satisfies readonly { id: string; label: string; icon: IconName; comesWith?: string }[];
 
 type PageId = (typeof PAGES)[number]['id'];
@@ -36,8 +37,6 @@ function useRoute(): [Route, (hash: string) => void] {
   }, []);
   return [route, (hash) => (location.hash = hash)];
 }
-
-const AGENT_NAMES: Record<Agent, string> = { claude: 'Claude Code', codex: 'Codex' };
 
 // The Agents the Orchestrator can't run yet; read once, since they change only with a restart.
 function useDisconnectedAgents(): Agent[] {
@@ -127,6 +126,8 @@ export function App() {
             selectedId={route.ticketId}
             onOpen={(id) => go(`#/tickets/${id}`)}
           />
+        ) : page.id === 'agents' || page.id === 'settings' ? (
+          <ConfigurationPage key={page.id} page={page.id} tickets={live.tickets} />
         ) : (
           <div className="grid h-full place-items-center text-mute">The {page.label} page comes with {page.comesWith}.</div>
         )}

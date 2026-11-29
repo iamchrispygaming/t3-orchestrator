@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { existsSync, readFileSync } from 'node:fs';
 import {
   escalationSettingsSchema,
+  modelTierSchema,
   type Agent,
   type ApprovedPlan,
   type Door,
@@ -150,10 +151,12 @@ function publicTicket({
   pausedFrom: _pausedFrom,
   quotaHold: _quotaHold,
   fixUp: _fixUp,
-  reviewContext: _reviewContext,
+  reviewContext,
   ...ticket
 }: StoredTicket): Ticket {
-  return ticket;
+  return ticket.state === 'reviewing' && reviewContext
+    ? { ...ticket, reviewTier: reviewContext.tier }
+    : ticket;
 }
 
 function errorMessage(error: unknown): string {
@@ -320,7 +323,7 @@ export class Engine {
         throw new Refused('Choose a Model Tier on the Ladder');
       }
       // Routing would move a disconnected Agent's tier the same way: show where it will run.
-      const chosen = connectedTier(this.settings().ladder, tier, this.deps.agentRunner.agents);
+      const chosen = connectedTier(this.routingLadder(), tier, this.deps.agentRunner.agents);
       if (!chosen) throw new Refused('No Agent is connected');
       if (ticket.prNumber !== null) {
         const pr = await github.getPullRequest(repo.owner, repo.name, ticket.prNumber);
@@ -635,6 +638,10 @@ export class Engine {
           return;
         }
         this.pendingMerges.delete(id);
+        if (!store.repoSettings(repo.id).autoMerge) {
+          if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
+          return;
+        }
         try {
           await github.mergePullRequest(repo.owner, repo.name, prNumber, 'squash', head);
         } catch (error) {
@@ -656,10 +663,18 @@ export class Engine {
     return this.deps.store.parallelLimits();
   }
 
+  slotUsage(): Readonly<Record<Agent, number>> {
+    return { ...this.slotsInUse };
+  }
+
   updateParallelLimits(change: UpdateParallelLimitsRequest): ParallelLimits {
     const limits = this.deps.store.updateParallelLimits(change);
-    this.schedule(); // a raised limit frees slots
+    this.settingsChanged();
     return limits;
+  }
+
+  settingsChanged(): void {
+    this.schedule(); // a raised limit frees slots
   }
 
   // Each setting has its own persisted key.
@@ -682,6 +697,10 @@ export class Engine {
 
   recordQuota(event: Extract<RunEvent, { type: 'rate-limit' }>): void {
     this.quota.record(event);
+  }
+
+  private routingLadder(): ModelTier[] {
+    return this.settings().ladder.map((tier) => modelTierSchema.parse(tier));
   }
 
   // Recover before the quota wake-up dispatches the Ready queue.
@@ -707,7 +726,7 @@ export class Engine {
   }
 
   private reviewerFor(author: ModelTier): ModelTier | undefined {
-    return reviewerTier(this.settings().ladder, author, this.deps.agentRunner.agents);
+    return reviewerTier(this.routingLadder(), author, this.deps.agentRunner.agents);
   }
 
   private legacyReviewContext(ticket: StoredTicket): ReviewContext | undefined {
@@ -806,7 +825,7 @@ export class Engine {
   // An interrupted Run waits for its own Agent and reruns at the same tier.
   // A tier of an Agent that isn't connected moves up to a connected Agent's tier first.
   private route(ticket: StoredTicket): ModelTier | undefined {
-    const { ladder } = this.settings();
+    const ladder = this.routingLadder();
     const agents = this.deps.agentRunner.agents;
     const own = connectedTier(ladder, ticket.tier, agents);
     if (!own) return undefined;
@@ -943,6 +962,11 @@ export class Engine {
         this.handBack(id, end.reason);
         return;
       case 'succeeded': {
+        const current = store.getTicket(id)!;
+        if (!store.repoSettings(repo.id).advisoryReview && mostCautious(current.door, end.run.door) === 'one-way') {
+          this.awaitMerge(current, 'Awaiting merge');
+          return;
+        }
         const reviewer = this.reviewerFor(ticket.tier);
         if (!reviewer) {
           this.awaitMerge(ticket, "Review couldn't run");
@@ -967,7 +991,7 @@ export class Engine {
   private escalate(id: number, outcome: RunOutcomeKind, reason: string): void {
     const ticket = this.deps.store.getTicket(id)!;
     if (ticket.state === 'merged') return;
-    const next = nextTier(this.settings().ladder, ticket.tier, this.deps.agentRunner.agents);
+    const next = nextTier(this.routingLadder(), ticket.tier, this.deps.agentRunner.agents);
     if (!next) {
       const handbackReason = `Failed at ${tierLabel(ticket.tier)}, the most capable Model Tier on the Ladder (${outcome}): ${reason}`;
       this.handBack(id, handbackReason);
@@ -1279,7 +1303,9 @@ export class Engine {
     if (this.deps.store.getTicket(ticket.id)!.state === 'merged') return;
     this.deps.store.updateTicket(ticket.id, { state: 'awaiting-merge', fixUp: null });
     this.emit(ticket.id);
-    this.deps.notifier.notify({ title, body: `${ticket.repo} #${ticket.issueNumber}: ${ticket.title}` });
+    if (this.deps.store.notificationSettings().mergeCheckpoint) {
+      this.deps.notifier.notify({ title, body: `${ticket.repo} #${ticket.issueNumber}: ${ticket.title}` });
+    }
   }
 
   private async review(ticket: StoredTicket, repo: TargetRepo, context: ReviewContext, workSignal: AbortSignal): Promise<void> {
