@@ -17,6 +17,7 @@ export type FakePullRequest = NewPullRequest & {
   state: 'open' | 'closed';
   merged: boolean;
   mergeMethod: MergeMethod | null;
+  comments: string[];
 };
 
 // A blocking issue: a number in the same repo, or an issue in another repo.
@@ -207,7 +208,7 @@ export class FakeGitHub implements GitHub {
     const repo = this.repo(owner, name);
     if (!this.branches(owner, name).includes(pr.head)) throw new Error(`branch ${pr.head} was never pushed`);
     const number = this.nextNumber++;
-    repo.pulls.push({ ...pr, number, state: 'open', merged: false, mergeMethod: null });
+    repo.pulls.push({ ...pr, number, state: 'open', merged: false, mergeMethod: null, comments: [] });
     return { number };
   }
 
@@ -221,6 +222,11 @@ export class FakeGitHub implements GitHub {
     this.openPull(owner, name, number).draft = false;
   }
 
+  async commentOnPullRequest(owner: string, name: string, number: number, body: string): Promise<void> {
+    this.maybeFail('commentOnPullRequest');
+    this.openPull(owner, name, number).comments.push(body);
+  }
+
   async getChecks(owner: string, name: string, _ref: string): Promise<ChecksState> {
     this.maybeFail('getChecks');
     while (this.checksHeld) await this.checksHeld.promise;
@@ -232,12 +238,13 @@ export class FakeGitHub implements GitHub {
     return this.repo(owner, name).failedJobs.map((job) => ({ ...job }));
   }
 
-  async mergePullRequest(owner: string, name: string, number: number, method: MergeMethod): Promise<void> {
+  async mergePullRequest(owner: string, name: string, number: number, method: MergeMethod, expectedHead: string): Promise<void> {
     this.maybeFail('mergePullRequest');
     const pr = this.openPull(owner, name, number);
     if (pr.draft) throw new Error(`PR #${number} is still a draft`);
-    Object.assign(pr, { state: 'closed', merged: true, mergeMethod: method });
     const repo = this.repo(owner, name);
+    if (git(repo.info.cloneUrl, 'rev-parse', pr.head) !== expectedHead) throw new Error('PR head moved');
+    Object.assign(pr, { state: 'closed', merged: true, mergeMethod: method });
     // Like GitHub: a merged PR closes the issues its body names with "Closes #n".
     for (const match of pr.body.matchAll(/\bCloses #(\d+)\b/gi)) {
       const issue = repo.issues.get(Number(match[1]));

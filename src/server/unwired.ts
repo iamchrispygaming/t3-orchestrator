@@ -19,6 +19,7 @@ export const unwiredGitHub: GitHub = {
   getPullRequestTitle: refuse('GitHub'),
   createPullRequest: refuse('GitHub'),
   updatePullRequest: refuse('GitHub'),
+  commentOnPullRequest: refuse('GitHub'),
   markPullRequestReady: refuse('GitHub'),
   getFailedJobs: refuse('GitHub'),
   getChecks: refuse('GitHub'),

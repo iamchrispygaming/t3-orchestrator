@@ -141,17 +141,24 @@ describe('usage, Cost and quota', () => {
     runEvents.set(1, [[rateLimit('claude', 'near-limit', inFuture(hours(3)))]]);
     await (await register(repo.id, 1)).merged;
 
+    const reviewing = next(2, 'reviewing');
     const { ticket, merged } = await register(repo.id, 2, claudeHaiku);
-    await merged;
+    await reviewing;
 
     expect(started).toEqual([
       [1, claudeHaiku],
       [2, codexSolLow],
     ]);
     expect((await api.getTicket(ticket.id)).tier).toEqual(codexSolLow);
+    expect((await api.getTicket(ticket.id)).reviews).toEqual([]);
     // From further up the Ladder, the move goes to the other Agent's next tier above.
+    const reviewingSonnet = next(3, 'reviewing');
     const sonnet = await register(repo.id, 3, claudeSonnet);
+    await reviewingSonnet;
+    clock.advance(hours(3));
+    await merged;
     await sonnet.merged;
+    expect((await api.getTicket(ticket.id)).reviews.map((review) => review.tier)).toEqual([claudeSonnet]);
     expect(started.at(-1)).toEqual([3, codexSolHigh]);
   });
 
@@ -160,7 +167,9 @@ describe('usage, Cost and quota', () => {
     runEvents.set(1, [[rateLimit('claude', 'near-limit', inFuture(hours(3)))]]);
     runEvents.set(2, [[rateLimit('codex', 'near-limit', inFuture(hours(1)))]]);
     await (await register(repo.id, 1)).merged;
-    await (await register(repo.id, 2)).merged; // moved to Codex, which then nears its limit too
+    const reviewing = next(2, 'reviewing');
+    const second = await register(repo.id, 2); // moved to Codex, which then nears its limit too
+    await reviewing;
 
     const paused = next(3, 'paused');
     const { ticket, merged } = await register(repo.id, 3);
@@ -169,7 +178,12 @@ describe('usage, Cost and quota', () => {
     expect(started.map(([issue]) => issue)).toEqual([1, 2]);
 
     // Codex frees first: the Ticket resumes to Ready and moves to Codex.
+    const reviewingThird = next(3, 'reviewing');
     clock.advance(hours(1));
+    await reviewingThird;
+    expect((await api.getTicket(ticket.id)).reviews).toEqual([]);
+    clock.advance(hours(2));
+    await second.merged;
     await merged;
     const states = seen.filter((s) => s.issue === 3).map((s) => s.state);
     expect(states.filter((state, i) => state !== states[i - 1])).toEqual(['ready', 'paused', 'ready', 'running', 'reviewing', 'merged']);
@@ -181,13 +195,19 @@ describe('usage, Cost and quota', () => {
     runEvents.set(1, [[rateLimit('claude', 'near-limit', inFuture(hours(3)))]]);
     runEvents.set(2, [[rateLimit('codex', 'near-limit', inFuture(hours(3)))]]);
     await (await register(repo.id, 1)).merged;
-    await (await register(repo.id, 2)).merged;
+    const reviewing = next(2, 'reviewing');
+    const second = await register(repo.id, 2);
+    await reviewing;
     const paused = next(3, 'paused');
     const { ticket, merged } = await register(repo.id, 3);
     await paused;
 
+    const reviewingThird = next(3, 'reviewing');
     const resumed = await api.resumeTicket(ticket.id);
     expect(resumed.state).not.toBe('paused');
+    await reviewingThird;
+    clock.advance(hours(3));
+    await second.merged;
     await merged;
     expect(started.at(-1)).toEqual([3, claudeHaiku]);
 
@@ -331,7 +351,9 @@ describe('usage, Cost and quota', () => {
     github.failNext('createPullRequest');
     const { ticket, merged } = await register(repo.id, 1);
     await until(async () => (await api.getTicket(ticket.id)).state !== 'running');
-    await (await register(repo.id, 2)).merged;
+    const reviewing = next(2, 'reviewing');
+    const second = await register(repo.id, 2);
+    await reviewing;
 
     const detail = await api.getTicket(ticket.id);
     expect(detail.state).toBe('paused');
@@ -339,6 +361,7 @@ describe('usage, Cost and quota', () => {
 
     clock.advance(hours(2));
     await merged;
+    await second.merged;
     expect(started).toEqual([[1, claudeHaiku], [2, codexSolLow], [1, claudeHaiku]]);
   });
 
@@ -357,8 +380,9 @@ describe('usage, Cost and quota', () => {
     writeFileSync(join(worktree, 'mine.txt'), 'my edit\n');
 
     // Other work moves around it while it waits: a Claude Ticket moves to Codex.
-    const other = await register(repo.id, 2);
-    await other.merged;
+    const reviewing = next(2, 'reviewing');
+    await register(repo.id, 2);
+    await reviewing;
     clock.advance(hours(1));
 
     expect(readFileSync(join(worktree, 'partial.txt'), 'utf8')).toBe('half done\n');
@@ -377,6 +401,7 @@ describe('usage, Cost and quota', () => {
     runEvents.set(1, [[rateLimit('claude', 'near-limit', inFuture(hours(3))), rateLimit('codex', 'near-limit', inFuture(hours(3)))]]);
     const paused = next(2, 'paused');
     const merged = next(1, 'merged');
+    const reviewing = next(1, 'reviewing');
     await api.registerApprovedPlan({
       repoId: repo.id,
       tickets: [
@@ -384,11 +409,13 @@ describe('usage, Cost and quota', () => {
         { issueNumber: 2, tier: claudeHaiku, door: 'two-way' },
       ],
     });
-    await merged;
+    await reviewing;
     await paused;
 
     expect(started).toEqual([[1, claudeHaiku]]);
     const states = seen.filter((s) => s.issue === 2).map((s) => s.state);
     expect(states.filter((state, i) => state !== states[i - 1])).toEqual(['ready', 'running', 'ready', 'paused']);
+    clock.advance(hours(3));
+    await merged;
   });
 });

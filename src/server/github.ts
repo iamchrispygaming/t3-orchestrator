@@ -26,9 +26,10 @@ export interface GitHub {
   getPullRequestTitle(owner: string, name: string, number: number): Promise<string>;
   createPullRequest(owner: string, name: string, pr: NewPullRequest): Promise<{ number: number }>;
   updatePullRequest(owner: string, name: string, number: number, change: { body: string }): Promise<void>;
+  commentOnPullRequest(owner: string, name: string, number: number, body: string): Promise<void>;
   markPullRequestReady(owner: string, name: string, number: number): Promise<void>;
   getChecks(owner: string, name: string, ref: string): Promise<ChecksState>;
   // The failed CI jobs on `ref`, each with the tail of its log.
   getFailedJobs(owner: string, name: string, ref: string): Promise<FailedJob[]>;
-  mergePullRequest(owner: string, name: string, number: number, method: MergeMethod): Promise<void>;
+  mergePullRequest(owner: string, name: string, number: number, method: MergeMethod, expectedHead: string): Promise<void>;
 }
