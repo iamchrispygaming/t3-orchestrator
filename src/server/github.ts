@@ -51,6 +51,9 @@ export interface GitHub {
   // or a crash before the answer was saved, never makes the issue twice. It must see
   // an issue created moments ago, so not the eventually consistent search API.
   findIssueByMarker(repo: Omit<IssueRef, 'number'>, marker: string): Promise<IssueRef | null>;
+  // Post a comment if the issue does not already have one with this exact body.
+  // A publication retry after a lost response must see the comment immediately.
+  ensureIssueComment(issue: IssueRef, body: string): Promise<void>;
   // Relationship writes are idempotent so a partially published Plan can be retried.
   addSubIssue(parent: IssueRef, child: IssueRef): Promise<void>;
   addBlocker(blocked: IssueRef, blocker: IssueRef): Promise<void>;

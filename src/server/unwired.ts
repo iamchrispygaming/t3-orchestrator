@@ -14,6 +14,7 @@ export const unwiredGitHub: GitHub = {
   getIssue: refuse('GitHub'),
   createIssue: refuse('GitHub'),
   findIssueByMarker: refuse('GitHub'),
+  ensureIssueComment: refuse('GitHub'),
   addSubIssue: refuse('GitHub'),
   addBlocker: refuse('GitHub'),
   getPullRequestTitle: refuse('GitHub'),

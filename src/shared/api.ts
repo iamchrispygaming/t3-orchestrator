@@ -199,15 +199,17 @@ export const planMessageSchema = z.discriminatedUnion('from', [
 export type PlanMessage = z.infer<typeof planMessageSchema>;
 
 // thinking: the Planner's turn. asking: a round waits for answers.
+// paused: an unanswered turn is waiting for the Planner Agent's quota.
 // drafted: a draft and no open questions. failed: the last turn broke; replying retries.
 // publishing: approval has started and can be retried. approved: the Tickets are queued.
-export const planStatusSchema = z.enum(['thinking', 'asking', 'drafted', 'failed', 'publishing', 'approved']);
+export const planStatusSchema = z.enum(['thinking', 'asking', 'drafted', 'failed', 'publishing', 'approved', 'paused']);
 export type PlanStatus = z.infer<typeof planStatusSchema>;
 
 export const planSchema = z.object({
   id: z.number().int(),
   repoId: z.number().int(),
   tier: modelTierSchema, // the Planner tier this Plan started at; its session stays on it
+  seedIssueNumber: z.number().int().positive().optional(),
   status: planStatusSchema,
   createdAt: z.iso.datetime(),
   draft: planDraftSchema.nullable(),
@@ -217,10 +219,10 @@ export const planSchema = z.object({
 });
 export type Plan = z.infer<typeof planSchema>;
 
-export const startPlanRequestSchema = z.object({
-  repoId: z.number().int(),
-  idea: z.string().min(1),
-});
+export const startPlanRequestSchema = z.union([
+  z.object({ repoId: z.number().int(), seedIssueNumber: z.number().int().positive(), idea: z.string().min(1).optional() }),
+  z.object({ repoId: z.number().int(), idea: z.string().min(1), seedIssueNumber: z.undefined().optional() }),
+]);
 export type StartPlanRequest = z.infer<typeof startPlanRequestSchema>;
 
 // An answer to the open round, or "just draft it" (with optional words of its own).
