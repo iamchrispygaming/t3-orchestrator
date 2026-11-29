@@ -646,7 +646,7 @@ describe('the Planner interview', () => {
     expect(agent.calls[2]!.instructions).toMatch(/ask no more questions/i);
   });
 
-  it('coalesces repeated draft commands while a superseded turn is shutting down', async () => {
+  it('keeps distinct draft instructions and coalesces repeated commands while a superseded turn shuts down', async () => {
     let answering = false;
     let windingDown = false;
     const lateResult = Promise.withResolvers<ReturnType<typeof drafted>>();
@@ -672,10 +672,13 @@ describe('the Planner interview', () => {
       await api.replyToPlan(plan.id, { text: 'Use HTML.' });
       await vi.waitFor(() => expect(answering).toBe(true));
 
-      expect((await api.replyToPlan(plan.id, { justDraft: true })).status).toBe('thinking');
+      expect((await api.replyToPlan(plan.id, { justDraft: true, text: 'Use semantic markup.' })).status).toBe('thinking');
       lateResult.resolve(drafted(draft, { message: 'Superseded result' }));
       await vi.waitFor(() => expect(windingDown).toBe(true));
       expect((await api.replyToPlan(plan.id, { text: 'just draft it' })).status).toBe('thinking');
+      const withHeading = { justDraft: true, text: 'Include a heading.' } as const;
+      expect((await api.replyToPlan(plan.id, withHeading)).status).toBe('thinking');
+      expect((await api.replyToPlan(plan.id, withHeading)).status).toBe('thinking');
       shutdown.resolve();
       expect((await settled(events, plan.id)).status).toBe('drafted');
     } finally {
@@ -687,9 +690,12 @@ describe('the Planner interview', () => {
 
     const after = await start().getPlan(plan.id);
     expect(after).toMatchObject({ status: 'drafted', draft });
-    expect(after.messages.filter((m) => m.from === 'user' && m.justDraft)).toHaveLength(1);
+    expect(after.messages.filter((m) => m.from === 'user' && m.justDraft).map((m) => m.text))
+      .toEqual(['Use semantic markup.', 'Include a heading.']);
     expect(after.messages.map((m) => m.text)).not.toContain('Superseded result');
     expect(agent.calls).toHaveLength(3);
+    expect(agent.calls[2]!.instructions).toContain('Use semantic markup.');
+    expect(agent.calls[2]!.instructions).toContain('Include a heading.');
   });
 
   it('never publishes a new round next to the previous draft when that round returns no draft', async () => {

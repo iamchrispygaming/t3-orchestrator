@@ -189,7 +189,8 @@ export class Planner {
     if (plan.status === 'thinking') {
       // The pending command survives a restart along with the turn it requested.
       const latest = store.listPlanMessages(id).at(-1);
-      if (latest?.from === 'user' && latest.justDraft) return this.plan(id);
+      const repeatsCommand = req.text === undefined || isJustDraft(req.text) || req.text === latest?.text;
+      if (latest?.from === 'user' && latest.justDraft && repeatsCommand) return this.plan(id);
     }
     store.transaction(() => {
       store.addPlanMessage(id, { from: 'user', text: req.text ?? 'Just draft it.', justDraft, at: clock.now().toISOString() });
