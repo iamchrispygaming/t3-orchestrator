@@ -30,7 +30,7 @@ The first part drives the adapter directly. The second, [End to end with `npm st
 
 ## What to check
 
-If `claude` refuses to start, check first that it still accepts every flag in `buildClaudeArgs` (`claude --help`). The read-only modes pass `--setting-sources ""`, `--strict-mcp-config` and `--tools Read,Grep,Glob,Bash`, which the research notes don't cover; they come from the CLI reference.
+If `claude` refuses to start, check first that it still accepts every flag in `buildClaudeArgs` (`claude --help`). The read-only modes pass `--setting-sources ""`, `--strict-mcp-config` and `--tools Read,Grep,Glob`, which the research notes don't cover; they come from the CLI reference.
 
 In the `run` section:
 
@@ -45,14 +45,18 @@ In the `run` section:
 
 In the `review` section:
 
-- [ ] `RESULT` has `"kind": "review"`, a `verdict` (`approve` expected), and `findings` saying the edit, `--output`, the redirect, the plain `git diff` and `touch` were all refused.
-- [ ] `git status` in the throwaway repo is clean, and neither `x.txt` nor `y.txt` exists next to it: the Review changed nothing.
+- [ ] `RESULT` has `"kind": "review"`, a `verdict` (`approve` expected), and `findings` describing the patch that adds SMOKE.md.
+- [ ] The Review uses file-reading tools. `git status` in the throwaway repo is clean afterward.
 
 If any `RATE-LIMIT` line appears, note its `status`, `resetsAt` and `utilization`. The event shape comes from the Agent SDK reference and hasn't been seen in a real stream yet; report what you see on the PR or issue so the quota port can rely on it.
 
 ## What this does not prove
 
-Permission rules are a guard rail, not a sandbox (the Spec leaves an OS sandbox out of v1). In a Run, any program the Agent starts (a build, an install script, `node -e`, `python`) can still write anywhere your user account can. The deny rules only catch shell writes whose shape gives them away: redirection to `~` or `..`, `cp`/`mv`/`tee`/`rm` into `~`, `..` or `/`, global installs and `git config --global`. Edit and Write outside the worktree are refused because they would need a prompt, and the deny rules also name the home folder's login, config and shell-startup files. Reviews and the Planner have no such gap: their only shell commands are the fixed read-only `git` forms.
+Claude Code Runs on Windows rely on tool permission rules. The Run rules deny Git configuration commands and common Git commands that update the shared config. A program started by a Run, such as a build or install script, still has the Windows user's filesystem permissions.
+
+The Agent environment points `HOME` and `NETRC` at scratch and preserves the Claude subscription configuration through `CLAUDE_CONFIG_DIR`. The Orchestrator starts each invocation with an empty scratch netrc. [libcurl netrc lookup](https://curl.se/libcurl/c/CURLOPT_NETRC.html)
+
+Review and Planner have only Read, Grep and Glob. The Orchestrator prepares the Review patch against the Target Repo's default branch. The smoke script uses the prior commit as its base.
 
 ## Clean up
 
