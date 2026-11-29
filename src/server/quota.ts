@@ -28,6 +28,11 @@ const MAX_TIMER_MS = 2 ** 31 - 1; // setTimeout's limit; a longer wait re-arms
 
 const AGENTS: Agent[] = ['claude', 'codex'];
 
+// The wait for the nth consecutive rejection; a streak a successful turn reset counts as the first.
+function backoffStep(streak: number): number {
+  return Math.min(MIN_REJECTION_BACKOFF_MS * 2 ** (Math.max(streak, 1) - 1), MAX_REJECTION_BACKOFF_MS);
+}
+
 export class Quota {
   private timers = new Map<Agent, () => void>();
   private store: Store;
@@ -85,15 +90,18 @@ export class Quota {
     return freesAt !== undefined && this.clock.now().getTime() < freesAt;
   }
 
-  // A turn's rejection inside the current backoff (parallel calls) keeps it;
-  // the first one after it ends starts the next, twice as long.
+  // A turn's rejection inside the current backoff (parallel calls) keeps its step but
+  // holds at least that long from now; the first one after it ends starts the next
+  // step, twice as long.
   private nextBackoff(agent: Agent): QuotaBackoff {
     const now = this.clock.now().getTime();
     const current = this.store.getQuotaReading(agent)?.backoff;
-    if (current && now < Date.parse(current.until)) return current;
+    if (current && now < Date.parse(current.until)) {
+      const until = Math.max(Date.parse(current.until), now + backoffStep(current.streak));
+      return { ...current, until: new Date(until).toISOString() };
+    }
     const streak = (current?.streak ?? 0) + 1;
-    const wait = Math.min(MIN_REJECTION_BACKOFF_MS * 2 ** (streak - 1), MAX_REJECTION_BACKOFF_MS);
-    return { streak, until: new Date(now + wait).toISOString() };
+    return { streak, until: new Date(now + backoffStep(streak)).toISOString() };
   }
 
   private freesAt(agent: Agent): number | undefined {
