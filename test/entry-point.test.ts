@@ -124,10 +124,8 @@ describe('the real entry point', () => {
   });
 
   // Only built, never started: no test runs real `claude`.
-  it('runs Agents with the Claude Code adapter, with only Claude connected until Codex is wired', async () => {
-    const { ClaudeCodeRunner } = await import('../src/server/claude-code.ts');
-    const { agentRunner } = realDependencies();
-    expect(agentRunner).toBeInstanceOf(ClaudeCodeRunner);
+  it('runs Agents with the Claude Code adapter when the Codex executable is unavailable', async () => {
+    const { agentRunner } = realDependencies({ T3O_CODEX_EXE: 'not-an-absolute-executable' });
     expect(agentRunner.agents).toEqual(['claude']);
   });
 });
