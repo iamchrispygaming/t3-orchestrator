@@ -69,7 +69,7 @@ export class RepoWorkspace {
     issueNumber: number,
     branch: string,
     defaultBranch: string,
-    { canStart, reset }: { canStart: () => boolean; reset: boolean },
+    { canStart, reset, base }: { canStart: () => boolean; reset: boolean; base?: string | undefined },
   ): Promise<TicketFolders | undefined> {
     return serially(this.gitDir, async () => {
       const folders = this.ticketFolders(issueNumber);
@@ -86,7 +86,7 @@ export class RepoWorkspace {
         await git(this.gitDir, 'worktree', 'remove', '--force', worktree);
       }
       await git(this.gitDir, 'worktree', 'prune');
-      await git(this.gitDir, 'worktree', 'add', '-B', branch, worktree, `origin/${defaultBranch}`);
+      await git(this.gitDir, 'worktree', 'add', '-B', branch, worktree, base ?? `origin/${defaultBranch}`);
       await mkdir(scratch, { recursive: true });
       return folders;
     });

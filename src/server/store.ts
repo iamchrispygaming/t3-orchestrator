@@ -141,6 +141,7 @@ const migrations: string[] = [
    );
    ALTER TABLE tickets ADD COLUMN paused_from TEXT;
    ALTER TABLE tickets ADD COLUMN quota_hold TEXT;`,
+  `ALTER TABLE tickets ADD COLUMN fix_up TEXT;`,
 ];
 
 // Run outcomes that are not failures: the next Run's instructions skip past them
@@ -153,7 +154,7 @@ export type StoredApprovedPlan = { id: number; repoId: number; approvedAt: strin
 
 export type NewTicket = Omit<
   StoredTicket,
-  'id' | 'repo' | 'prNumber' | 'handbackReason' | 'publishedHead' | 'pausedFrom' | 'quotaHold'
+  'id' | 'repo' | 'prNumber' | 'handbackReason' | 'publishedHead' | 'pausedFrom' | 'quotaHold' | 'fixUp'
 > & {
   planId: number;
   planPosition: number;
@@ -169,13 +170,16 @@ const SELECT_TICKETS = `SELECT t.*, r.owner || '/' || r.name AS repo
 // How Routing treats a Ticket's next Run despite quota: 'same-tier' after a quota hit
 // mid-Run (resume its worktree), or 'restart' after a server stop (start fresh).
 // A manual resume overrides the wait.
-export type QuotaHold = 'same-tier' | 'restart' | 'override' | 'override-same-tier';
+export type QuotaHold = 'same-tier' | 'restart' | 'override' | 'override-same-tier' | 'override-restart';
+
+type FixUp = { head: string; findings: string };
 
 export type StoredTicket = Ticket & {
   body: string;
   publishedHead: string | null;
   pausedFrom: TicketState | null;
   quotaHold: QuotaHold | null;
+  fixUp: FixUp | null;
 };
 
 // One Run's or Review's usage, with its Cost when it could be priced.
@@ -403,11 +407,15 @@ export class Store {
       publishedHead?: string;
       pausedFrom?: TicketState | null;
       quotaHold?: QuotaHold | null;
+      fixUp?: FixUp | null;
     },
   ): void {
     if (change.state !== undefined) this.db.prepare('UPDATE tickets SET state = ? WHERE id = ?').run(change.state, id);
     if (change.pausedFrom !== undefined) this.db.prepare('UPDATE tickets SET paused_from = ? WHERE id = ?').run(change.pausedFrom, id);
     if (change.quotaHold !== undefined) this.db.prepare('UPDATE tickets SET quota_hold = ? WHERE id = ?').run(change.quotaHold, id);
+    if (change.fixUp !== undefined) {
+      this.db.prepare('UPDATE tickets SET fix_up = ? WHERE id = ?').run(change.fixUp && JSON.stringify(change.fixUp), id);
+    }
     if (change.prNumber !== undefined) this.db.prepare('UPDATE tickets SET pr_number = ? WHERE id = ?').run(change.prNumber, id);
     if (change.tier !== undefined) {
       this.db.prepare('UPDATE tickets SET tier = ? WHERE id = ?').run(JSON.stringify(change.tier), id);
@@ -683,5 +691,6 @@ function toTicket(row: Row): StoredTicket {
     publishedHead: row.published_head == null ? null : String(row.published_head),
     pausedFrom: row.paused_from == null ? null : (String(row.paused_from) as TicketState),
     quotaHold: row.quota_hold == null ? null : (String(row.quota_hold) as QuotaHold),
+    fixUp: row.fix_up == null ? null : (JSON.parse(String(row.fix_up)) as FixUp),
   };
 }
