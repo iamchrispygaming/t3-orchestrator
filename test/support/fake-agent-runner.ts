@@ -1,4 +1,4 @@
-import type { PlanDraft, PlanQuestion } from '../../src/shared/api.ts';
+import type { Agent, PlanDraft, PlanQuestion } from '../../src/shared/api.ts';
 import type {
   AgentRunner,
   PlanOutcome,
@@ -91,10 +91,16 @@ type Script = {
 // Scriptable per call: queue a handler per mode; each start() takes the next one,
 // falling back to the mode's `otherwise` handler once the queue is empty.
 // A handler that throws is a crash.
+// `agents` is which Agents it reports as connected: both unless a test says otherwise.
 export class FakeAgentRunner implements AgentRunner {
   readonly calls: RunRequest[] = [];
+  readonly agents: readonly Agent[];
   private queues = new Map<RunMode, Script[]>();
   private fallbacks = new Map<RunMode, Handler>();
+
+  constructor({ agents = ['claude', 'codex'] }: { agents?: readonly Agent[] } = {}) {
+    this.agents = agents;
+  }
 
   otherwise(mode: RunMode, handler: Handler): this {
     this.fallbacks.set(mode, handler);

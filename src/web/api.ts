@@ -7,6 +7,7 @@ import {
   planSchema,
   serverEventSchema,
   settingsSchema,
+  systemStatusSchema,
   targetRepoSchema,
   ticketDetailSchema,
   ticketSchema,
@@ -75,6 +76,9 @@ export function createApiClient(fetchFn: FetchFn) {
       }
       const path = params.size ? `/api/tickets?${params}` : '/api/tickets';
       return z.array(ticketSchema).parse(await call(path, { signal }));
+    },
+    async getSystem() {
+      return systemStatusSchema.parse(await call('/api/system'));
     },
     async getSettings() {
       return settingsSchema.parse(await call('/api/settings'));

@@ -251,6 +251,12 @@ export type Settings = z.infer<typeof settingsSchema>;
 export const updateSettingsRequestSchema = settingsSchema.partial();
 export type UpdateSettingsRequest = z.infer<typeof updateSettingsRequestSchema>;
 
+// GET /api/system: which Agents the Orchestrator can run right now, in a fixed order.
+export const systemStatusSchema = z.object({
+  agents: z.array(z.object({ agent: agentSchema, connected: z.boolean() })),
+});
+export type SystemStatus = z.infer<typeof systemStatusSchema>;
+
 // Server-Sent Events on GET /api/events. The first event is always a snapshot.
 export const serverEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('snapshot'), tickets: z.array(ticketSchema), plans: z.array(planSchema) }),

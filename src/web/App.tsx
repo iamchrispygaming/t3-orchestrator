@@ -3,7 +3,8 @@
 // Closing the tab stops nothing: the server owns all work.
 import { useCallback, useEffect, useState } from 'react';
 import { Icon, type IconName } from './icons.tsx';
-import { useLive } from './live.ts';
+import type { Agent } from '../shared/api.ts';
+import { api, useLive } from './live.ts';
 import { TicketDrawer } from './TicketDrawer.tsx';
 import { TicketsPage } from './TicketsPage.tsx';
 import { needsYou } from './tickets.ts';
@@ -36,6 +37,20 @@ function useRoute(): [Route, (hash: string) => void] {
   return [route, (hash) => (location.hash = hash)];
 }
 
+const AGENT_NAMES: Record<Agent, string> = { claude: 'Claude Code', codex: 'Codex' };
+
+// The Agents the Orchestrator can't run yet; read once, since they change only with a restart.
+function useDisconnectedAgents(): Agent[] {
+  const [agents, setAgents] = useState<Agent[]>([]);
+  useEffect(() => {
+    api
+      .getSystem()
+      .then((system) => setAgents(system.agents.filter((a) => !a.connected).map((a) => a.agent)))
+      .catch(() => setAgents([]));
+  }, []);
+  return agents;
+}
+
 // The tab shows the Needs-you count in its title and as a dot on the favicon.
 function useTabBadge(count: number): void {
   useEffect(() => {
@@ -49,6 +64,7 @@ function useTabBadge(count: number): void {
 
 export function App() {
   const live = useLive();
+  const disconnected = useDisconnectedAgents();
   const [route, go] = useRoute();
   const needsYouCount = live.tickets.filter(needsYou).length;
   useTabBadge(needsYouCount);
@@ -86,10 +102,21 @@ export function App() {
       <header className="flex items-center gap-4 border-b border-line px-8">
         <h1 className="text-lg font-bold">{page.label}</h1>
         {needsYouCount > 0 && <span className="text-sm text-red-400">{needsYouCount} need you</span>}
-        <span className={`ml-auto flex items-center gap-2 text-xs ${live.connected ? 'text-green-400' : 'text-amber-300'}`}>
-          <i className="size-1.5 rounded-full bg-current" />
-          {live.connected ? 'Live' : 'Reconnecting…'}
-        </span>
+        <div className="ml-auto flex items-center gap-4">
+          {disconnected.map((agent) => (
+            <span
+              key={agent}
+              className="rounded-full border border-amber-300/40 px-2 py-0.5 text-xs text-amber-300"
+              title={`Routing, Escalation and Reviews skip ${AGENT_NAMES[agent]}'s Model Tiers until it is connected`}
+            >
+              {AGENT_NAMES[agent]} not connected
+            </span>
+          ))}
+          <span className={`flex items-center gap-2 text-xs ${live.connected ? 'text-green-400' : 'text-amber-300'}`}>
+            <i className="size-1.5 rounded-full bg-current" />
+            {live.connected ? 'Live' : 'Reconnecting…'}
+          </span>
+        </div>
       </header>
 
       <main className="overflow-auto px-6 pt-6.5 pb-20">

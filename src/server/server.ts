@@ -7,6 +7,7 @@ import { streamSSE } from 'hono/streaming';
 import type { z } from 'zod';
 import {
   addTargetRepoRequestSchema,
+  agentSchema,
   editPlanDraftRequestSchema,
   listTicketsQuerySchema,
   registerApprovedPlanRequestSchema,
@@ -16,6 +17,7 @@ import {
   startPlanRequestSchema,
   updateParallelLimitsRequestSchema,
   type ServerEvent,
+  type SystemStatus,
   updateSettingsRequestSchema,
   type TicketDetail,
 } from '../shared/api.ts';
@@ -107,6 +109,13 @@ export function createServer(deps: ServerDeps): Server {
     if (error instanceof PlanNotFound || error instanceof NotFound) return c.json({ error: error.message }, 404);
     if (error instanceof PlanBusy || error instanceof Refused) return c.json({ error: error.message }, 409);
     return c.json({ error: error.message }, 500);
+  });
+
+  app.get('/api/system', (c) => {
+    const status: SystemStatus = {
+      agents: agentSchema.options.map((agent) => ({ agent, connected: deps.agentRunner.agents.includes(agent) })),
+    };
+    return c.json(status);
   });
 
   app.get('/api/repos', (c) => c.json(engine.targetRepos()));

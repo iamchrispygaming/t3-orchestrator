@@ -1,7 +1,7 @@
 // The Run port (ADR 0002): one narrow interface for starting an Agent run at a
 // Model Tier in a worktree. Runs, Reviews and the Planner all use it.
 import { z } from 'zod';
-import { planDraftSchema, planQuestionSchema, type ModelTier } from '../shared/api.ts';
+import { planDraftSchema, planQuestionSchema, type Agent, type ModelTier } from '../shared/api.ts';
 
 export type JsonSchema = Record<string, unknown>;
 
@@ -97,5 +97,8 @@ export type RunRequest = {
 // A Run that crashes or exits non-zero throws from the iterable, or ends without a
 // 'result' event. Aborting `signal` (the Run time limit, a server stop) must end it.
 export interface AgentRunner {
+  // The Agents this runner can start: the connected ones. The engine never asks it
+  // for a Model Tier of any other Agent.
+  readonly agents: readonly Agent[];
   start(req: RunRequest): AsyncIterable<RunEvent>;
 }
