@@ -102,6 +102,7 @@ describe('Escalation', () => {
       plannerTier: opus,
       ladder: [haiku, solLow, sonnet, solHigh, opus, astra],
       runTimeLimitMinutes: 60,
+      ciWaitMinutes: 60,
     });
   });
 

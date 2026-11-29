@@ -14,6 +14,7 @@ import {
   registerTicketRequestSchema,
   replyToPlanRequestSchema,
   settingsSchema,
+  retryTicketRequestSchema,
   startPlanRequestSchema,
   updateParallelLimitsRequestSchema,
   type ServerEvent,
@@ -158,6 +159,13 @@ export function createServer(deps: ServerDeps): Server {
   });
 
   app.post('/api/tickets/:id/resume', (c) => c.json(engine.resumeTicket(Number(c.req.param('id')))));
+  app.post('/api/tickets/:id/stop', async (c) => c.json(await engine.stopTicket(Number(c.req.param('id')))));
+  app.post('/api/tickets/:id/take-over', async (c) => c.json(await engine.takeOverTicket(Number(c.req.param('id')))));
+  app.post('/api/tickets/:id/retry', async (c) => {
+    const req = await parseBody(c, retryTicketRequestSchema);
+    if (!req.success) return c.json({ error: req.error.message }, 400);
+    return c.json(await engine.retryTicket(Number(c.req.param('id')), req.data.tier));
+  });
 
   app.get('/api/tickets/:id', (c) => {
     const id = Number(c.req.param('id'));
@@ -165,6 +173,7 @@ export function createServer(deps: ServerDeps): Server {
     if (!ticket) return c.json({ error: `no Ticket ${id}` }, 404);
     const detail: TicketDetail = {
       ...ticket,
+      takeover: engine.takeoverLocation(id),
       runs: store.listRuns(id),
       reviews: store.listReviews(id),
       output: engine.output(id),

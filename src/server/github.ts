@@ -13,6 +13,7 @@ export type Blocker = IssueRef & { merged: boolean };
 export type NewIssue = { title: string; body: string; labels?: string[] };
 export type NewPullRequest = { head: string; base: string; title: string; body: string; draft: boolean };
 export type ChecksState = 'pending' | 'success' | 'failure';
+export type PullRequestState = 'open' | 'closed' | 'merged';
 export type FailedJob = { name: string; logTail: string };
 export type MergeMethod = 'squash';
 
@@ -29,7 +30,8 @@ export type RepoSnapshot = {
   pullRequests: {
     number: number;
     head: string; // its branch, so a PR is matched to its Ticket even before the Orchestrator records its number
-    state: 'open' | 'closed' | 'merged';
+    base: string;
+    state: PullRequestState;
     // The issues it closes when merged (`closingIssuesReferences`).
     closingIssues: IssueRef[];
   }[];
@@ -38,6 +40,7 @@ export type RepoSnapshot = {
 // The answer to a cheap "did anything change?" probe: a REST conditional request
 // on real GitHub, where an unchanged answer is a 304 that costs no rate limit.
 export type ChangeProbe = { changed: boolean; etag: string };
+export class PullRequestHeadChanged extends Error {}
 
 export interface GitHub {
   getRepo(owner: string, name: string): Promise<RepoInfo>;
@@ -54,6 +57,7 @@ export interface GitHub {
   // The issues blocking this one (native GitHub issue dependencies, same repo).
   getBlockers(owner: string, name: string, number: number): Promise<Blocker[]>;
   getPullRequestTitle(owner: string, name: string, number: number): Promise<string>;
+  reopenPullRequest(owner: string, name: string, number: number): Promise<void>;
   createPullRequest(owner: string, name: string, pr: NewPullRequest): Promise<{ number: number }>;
   updatePullRequest(owner: string, name: string, number: number, change: { body: string }): Promise<void>;
   commentOnPullRequest(owner: string, name: string, number: number, body: string): Promise<void>;
@@ -61,10 +65,10 @@ export interface GitHub {
   getChecks(owner: string, name: string, ref: string): Promise<ChecksState>;
   // The failed CI jobs on `ref`, each with the tail of its log.
   getFailedJobs(owner: string, name: string, ref: string): Promise<FailedJob[]>;
+  // The host must check expectedHead atomically with the merge.
   mergePullRequest(owner: string, name: string, number: number, method: MergeMethod, expectedHead: string): Promise<void>;
   // Pass the previous probe's `etag`, or null on a repo's first probe (always a change).
   detectChanges(owner: string, name: string, etag: string | null): Promise<ChangeProbe>;
   readRepo(owner: string, name: string): Promise<RepoSnapshot>;
-  // One PR's state, read once right after the Orchestrator opens it.
-  getPullRequest(owner: string, name: string, number: number): Promise<{ state: 'open' | 'closed' | 'merged' }>;
+  getPullRequest(owner: string, name: string, number: number): Promise<{ state: PullRequestState }>;
 }

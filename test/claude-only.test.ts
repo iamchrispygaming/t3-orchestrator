@@ -145,6 +145,20 @@ describe('Claude Code only (Codex not connected)', () => {
     expect(startedTiers('review')).toEqual([opus]);
   });
 
+  it('retries a handed-back Ticket at a chosen Codex tier on the next Claude tier above it', async () => {
+    agent.script('run', () => done({ status: 'needs-permission', reason: 'Need a token' }));
+    agent.otherwise('run', succeeds);
+    agent.otherwise('review', () => approve());
+
+    const { api, ticket } = await follow(haiku, handedBack);
+    const events = await api.events();
+    await events.next(); // snapshot
+    expect(await api.retryTicket(ticket.id, solLow)).toMatchObject({ state: 'ready', tier: sonnet });
+    await collect(events, ticket.id, merged);
+
+    expect(startedTiers('run')).toEqual([haiku, sonnet]);
+  });
+
   it('pauses rather than moving a Ticket to Codex when Claude is near its quota limit', async () => {
     const api = start();
     const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });

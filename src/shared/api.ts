@@ -17,7 +17,7 @@ export type Agent = z.infer<typeof agentSchema>;
 
 // paused: quota holds it (every Agent near its limit, or its own Agent ran out
 // mid-Run); it returns to its previous state when quota frees or the user resumes it.
-export const ticketStateSchema = z.enum(['waiting', 'ready', 'running', 'reviewing', 'awaiting-merge', 'merged', 'handback', 'paused']);
+export const ticketStateSchema = z.enum(['waiting', 'ready', 'running', 'reviewing', 'awaiting-merge', 'merged', 'handback', 'paused', 'taken-over']);
 export type TicketState = z.infer<typeof ticketStateSchema>;
 
 export const listTicketsQuerySchema = z.object({
@@ -80,6 +80,9 @@ export const ticketSchema = z.object({
 });
 export type Ticket = z.infer<typeof ticketSchema>;
 
+export const retryTicketRequestSchema = z.object({ tier: modelTierSchema });
+export const takeoverSchema = z.object({ worktree: z.string(), branch: z.string() });
+
 const issueRefSchema = z.object({ owner: z.string(), name: z.string(), number: z.number().int().positive() });
 
 export const approvedPlanSchema = z.object({
@@ -102,7 +105,7 @@ export type UpdateParallelLimitsRequest = z.infer<typeof updateParallelLimitsReq
 
 // How a Run ended. The Agent's own report (done, failed, cannot, needs-permission),
 // or what the Orchestrator saw: a crash or exit without a result, the Run time limit,
-// no commits, red CI. `quota-hit` and `interrupted` (Orchestrator or GitHub errors)
+// no commits, red CI. A quota hit, interruption, user stop, or CI wait timeout
 // are not failures: they use up no Model Tier.
 export const runOutcomeKindSchema = z.enum([
   'done',
@@ -116,6 +119,8 @@ export const runOutcomeKindSchema = z.enum([
   'review-rejected',
   'quota-hit',
   'interrupted',
+  'stopped',
+  'ci-timed-out',
 ]);
 export type RunOutcomeKind = z.infer<typeof runOutcomeKindSchema>;
 
@@ -138,6 +143,7 @@ export const reviewRecordSchema = z.object({
 export type ReviewRecord = z.infer<typeof reviewRecordSchema>;
 
 export const ticketDetailSchema = ticketSchema.extend({
+  takeover: takeoverSchema.optional(),
   runs: z.array(runRecordSchema),
   reviews: z.array(reviewRecordSchema),
   // Live Agent output of its Runs and Reviews since the server started, oldest first.
@@ -241,6 +247,7 @@ export const escalationSettingsSchema = z.object({
     .int()
     .positive()
     .max(Math.floor((2 ** 31 - 1) / 60_000)),
+  ciWaitMinutes: z.number().int().positive().max(Math.floor((2 ** 31 - 1) / 60_000)),
 });
 export type EscalationSettings = z.infer<typeof escalationSettingsSchema>;
 

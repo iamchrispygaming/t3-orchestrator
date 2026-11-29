@@ -413,7 +413,7 @@ export class Store {
       prNumber?: number;
       tier?: ModelTier;
       door?: Door;
-      handbackReason?: string;
+      handbackReason?: string | null;
       publishedHead?: string;
       pausedFrom?: TicketState | null;
       quotaHold?: QuotaHold | null;

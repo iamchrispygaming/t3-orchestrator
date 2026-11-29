@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { GITHUB_POLL_INTERVAL_MS } from '../src/server/poller.ts';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { ModelTier, ServerEvent } from '../src/shared/api.ts';
 import { createApiClient, type ApiClient, type EventStream } from '../src/web/api.ts';
@@ -355,4 +356,79 @@ it('restarts a stopped Review on the same PR head and Model Tier', async () => {
   expect(after.reviews[0]).toMatchObject({ endedAt: expect.any(String), verdict: null });
   expect(after.reviews[1]).toMatchObject({ tier: before.reviews[0]!.tier, verdict: 'approve' });
   expect(github.pulls('acme', 'widgets')[0]?.comments).toHaveLength(1);
+});
+
+it('keeps a handed-back Review fix-up handed back after restart and retries without its findings', async () => {
+  github.addIssue('acme', 'widgets', { number: 1, title: 'Ticket 1', body: 'Complete the work.' });
+  agent.script('run', (req) => {
+    commitFile(req.cwd, 'reviewed.txt', 'original work\n', 'Original work');
+    return done();
+  });
+  agent.script('review', () => approve({ verdict: 'changes-needed', findings: 'Cover the first case.' }));
+  agent.script('run', hang);
+  agent.script('run', (req) => {
+    expect(req.instructions).not.toContain('Cover the first case.');
+    commitFile(req.cwd, 'finished.txt', 'done\n', 'Finish the Ticket');
+    return done();
+  });
+
+  const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+  const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 1, tier, door: 'two-way' });
+  const runStarted = (event: ServerEvent) =>
+    event.type === 'output' && event.ticketId === ticket.id && event.text === 'fake run started';
+  await untilEvent(runStarted);
+  await untilEvent(runStarted);
+  expect(await api.stopTicket(ticket.id)).toMatchObject({ state: 'handback' });
+  const before = await api.getTicket(ticket.id);
+  await stop();
+
+  const snapshot = await start();
+  expect(snapshot.find((t) => t.id === ticket.id)).toMatchObject({ state: 'handback', handbackReason: 'The user stopped the Run.' });
+  const { output: _before, ...persisted } = before;
+  const { output: _after, ...restarted } = await api.getTicket(ticket.id);
+  expect(restarted).toEqual(persisted);
+  expect(agent.calls).toHaveLength(3);
+
+  await api.retryTicket(ticket.id, tier);
+  await expect.poll(async () => (await api.getTicket(ticket.id)).state, { timeout: 10_000 }).toBe('merged');
+  expect((await api.getTicket(ticket.id)).runs.map((run) => run.outcome)).toEqual(['done', 'stopped', 'done']);
+});
+
+it('hands back a restarted Review whose PR closes, and does not review it again after another restart', async () => {
+  github.addIssue('acme', 'widgets', { number: 1, title: 'Ticket 1', body: 'Complete the work.' });
+  agent.script('run', (req) => {
+    commitFile(req.cwd, 'reviewed.txt', 'ready for review\n', 'Complete the work');
+    return done();
+  });
+  agent.script('review', hang);
+  const restartedReview = Promise.withResolvers<void>();
+  const reviewStopped = Promise.withResolvers<void>();
+  agent.script('review', (req) => {
+    restartedReview.resolve();
+    return hang(req);
+  }, { shutdown: async () => reviewStopped.resolve() });
+
+  const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+  const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 1, tier, door: 'two-way' });
+  await untilEvent((event) =>
+    event.type === 'output' && event.ticketId === ticket.id && event.text === 'fake review started',
+  );
+  await stop();
+
+  await start();
+  await restartedReview.promise;
+  const { prNumber } = await api.getTicket(ticket.id);
+  github.closePullRequest('acme', 'widgets', prNumber!);
+  clock.advance(GITHUB_POLL_INTERVAL_MS);
+  await reviewStopped.promise;
+  await expect.poll(async () => (await api.getTicket(ticket.id)).state, { timeout: 10_000 }).toBe('handback');
+  const handedBack = await api.getTicket(ticket.id);
+  expect(handedBack.handbackReason).toBe('The pull request was closed without merging.');
+  expect(handedBack.reviews.map((review) => review.endedAt)).toEqual([expect.any(String), expect.any(String)]);
+  await stop();
+
+  const snapshot = await start();
+  expect(snapshot.find((t) => t.id === ticket.id)).toMatchObject({ state: 'handback' });
+  expect(agent.calls.filter((call) => call.mode === 'review')).toHaveLength(2);
+  expect(github.pulls('acme', 'widgets')).toMatchObject([{ merged: false }]);
 });
