@@ -22,7 +22,7 @@ import {
   updateSettingsRequestSchema,
   type TicketDetail,
 } from '../shared/api.ts';
-import type { AgentRunner } from './agent-runner.ts';
+import type { AgentRunner, RunEvent } from './agent-runner.ts';
 import { systemClock, type Clock } from './clock.ts';
 import { resolveDataFolder } from './data-folder.ts';
 import { Engine, NotFound, Refused } from './engine.ts';
@@ -39,6 +39,7 @@ export type ServerDeps = {
   env: Record<string, string | undefined>;
   github: GitHub;
   agentRunner: AgentRunner;
+  readAgentQuota?: (signal: AbortSignal) => Promise<Extract<RunEvent, { type: 'rate-limit' }> | undefined>;
   clock?: Clock;
   notifier?: Notifier;
   log?: (message: string, error?: unknown) => void;
@@ -62,10 +63,11 @@ export type StartDeps = Omit<ServerDeps, 'github'> & {
 export async function startServer(deps: StartDeps): Promise<Server> {
   const token = await deps.ghAuth.token();
   if (!token) throw new GhNotLoggedIn();
-  return createServer({ ...deps, github: deps.github(token) });
+  const initialQuota = await deps.readAgentQuota?.(AbortSignal.timeout(10_000)).catch(() => undefined);
+  return createServer({ ...deps, github: deps.github(token) }, initialQuota);
 }
 
-export function createServer(deps: ServerDeps): Server {
+export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, { type: 'rate-limit' }>): Server {
   const dataFolder = resolveDataFolder(deps.env);
   mkdirSync(dataFolder, { recursive: true });
   const store = new Store(join(dataFolder, 't3o.db'));
@@ -90,7 +92,22 @@ export function createServer(deps: ServerDeps): Server {
     log,
   });
   planner.resume();
-  engine.start();
+  engine.start(initialQuota);
+  const quotaStop = new AbortController();
+  let cancelQuotaRefresh: (() => void) | undefined;
+  let quotaRefresh: Promise<void> | undefined;
+  const readAgentQuota = deps.readAgentQuota;
+  if (readAgentQuota) {
+    const schedule = () => {
+      if (quotaStop.signal.aborted) return;
+      cancelQuotaRefresh = clock.setTimer(60_000, () => {
+        quotaRefresh = readAgentQuota(quotaStop.signal).then((reading) => {
+          if (reading && !quotaStop.signal.aborted) engine.recordQuota(reading);
+        }).catch(() => {}).finally(schedule);
+      });
+    };
+    schedule();
+  }
   const poller = new GitHubPoller({ store, github: deps.github, engine, clock, log });
   poller.start();
   const openStreams = new Set<() => void>();
@@ -265,6 +282,9 @@ export function createServer(deps: ServerDeps): Server {
   return {
     app,
     async close() {
+      quotaStop.abort();
+      cancelQuotaRefresh?.();
+      await quotaRefresh;
       await poller.stop();
       await Promise.all([engine.stop(), planner.stop()]);
       const closedStreams = openStreams.size;

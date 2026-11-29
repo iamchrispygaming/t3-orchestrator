@@ -4,10 +4,14 @@
 // through `startServer`, so the gh login check runs before a port opens or the
 // data folder is written.
 import { spawn } from 'node:child_process';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
+import type { RunRequest } from './agent-runner.ts';
 import { ClaudeCodeRunner } from './claude-code.ts';
 import { systemClock } from './clock.ts';
+import { discoverCodex } from './codex-code.ts';
+import { resolveDataFolder } from './data-folder.ts';
 import { ghCliAuth, GhNotLoggedIn } from './gh-auth.ts';
 import { silentNotifier } from './notifier.ts';
 import { startServer, type StartDeps } from './server.ts';
@@ -16,16 +20,33 @@ import { unwiredGitHub } from './unwired.ts';
 export const DEFAULT_PORT = 4317;
 export const WEB_ROOT = fileURLToPath(new URL('../../dist/web', import.meta.url));
 
-export type RealDependencies = Pick<StartDeps, 'ghAuth' | 'github' | 'agentRunner' | 'clock' | 'notifier'>;
+export type RealDependencies = Pick<StartDeps, 'ghAuth' | 'github' | 'agentRunner' | 'clock' | 'notifier' | 'readAgentQuota'> & {
+  codexUnavailable?: string;
+};
 
-// The one place the real app's dependencies are built. Agents run on the Claude
-// Code adapter alone until the Codex adapter (#42) is connected; the GitHub
-// stand-in remains until the real client (#43) is.
-export function realDependencies(): RealDependencies {
+// The one place the real app's dependencies are built.
+export function realDependencies(env: NodeJS.ProcessEnv = process.env): RealDependencies {
+  const claude = new ClaudeCodeRunner({ baseEnv: env });
+  const codex = discoverCodex(env);
   return {
     ghAuth: ghCliAuth,
     github: () => unwiredGitHub,
-    agentRunner: new ClaudeCodeRunner(),
+    ...('reason' in codex ? {
+      agentRunner: {
+        agents: claude.agents,
+        start(request: RunRequest) {
+          if (request.tier.agent === 'codex') throw new Error(codex.reason);
+          return claude.start(request);
+        },
+      },
+      codexUnavailable: codex.reason,
+    } : {
+      agentRunner: {
+        agents: [...claude.agents, ...codex.agents],
+        start: (request) => (request.tier.agent === 'codex' ? codex : claude).start(request),
+      },
+      readAgentQuota: (signal) => codex.readQuota(join(resolveDataFolder(env), 'codex-quota'), signal),
+    }),
     clock: systemClock,
     notifier: silentNotifier,
   };
@@ -61,7 +82,7 @@ class PortInUse extends Error {}
 // Boots and listens, or prints why it can't and exits with code 1.
 export async function runOrchestrator(options: OrchestratorOptions): Promise<Orchestrator | undefined> {
   const env = options.env ?? process.env;
-  const deps = options.deps ?? realDependencies();
+  const deps = options.deps ?? realDependencies(env);
   const print = options.print ?? console.log;
   const exit = options.exit ?? ((code) => process.exit(code));
   const port = Number(env.T3O_PORT ?? DEFAULT_PORT);
@@ -69,6 +90,7 @@ export async function runOrchestrator(options: OrchestratorOptions): Promise<Orc
 
   try {
     const server = await startServer({ ...deps, env, webRoot: WEB_ROOT, port });
+    if (deps.codexUnavailable) print('Codex Tickets cannot run on Codex. ' + deps.codexUnavailable);
     const http = await new Promise<ReturnType<typeof serve>>((resolve, reject) => {
       const listener = serve({ fetch: server.app.fetch, hostname: '127.0.0.1', port }, () => resolve(listener));
       listener.once('error', (error: NodeJS.ErrnoException) => {

@@ -113,7 +113,7 @@ This needs the real GitHub client (#43) as well as the Claude Code adapter. Unti
 
 ### Steps
 
-1. From the Orchestrator clone, run `npm start`. It opens the dashboard; the header shows **Codex not connected**, and `curl http://127.0.0.1:4317/api/system` shows `claude` connected and `codex` not.
+1. In the smoke-test shell, set `T3O_CODEX_EXE` to a nonexistent path to exercise Claude-only routing. From the Orchestrator clone, run `npm start`. The dashboard shows **Codex not connected**, and `curl http://127.0.0.1:4317/api/system` shows only Claude connected.
 2. Add the throwaway repo as a Target Repo and register issue #1 as a Ticket (the dashboard has no form for these yet, so use the API; `cmd` quoting shown):
 
    ```sh
@@ -135,3 +135,14 @@ This needs the real GitHub client (#43) as well as the Claude Code adapter. Unti
 ### Clean up
 
 Stop `npm start` with Ctrl+C, delete the throwaway repo on GitHub, and delete the `T3O_DATA_DIR` folder if you set one.
+
+## End to end with one Codex Ticket
+
+This manual test consumes ChatGPT subscription quota. It uses one Codex Run and, if enabled, one Claude Review. Use a throwaway Target Repo and a fresh `T3O_DATA_DIR`. Running the Ticket requires the real GitHub client (#43).
+
+1. Install the native Windows Codex CLI and sign in with ChatGPT. Set up its elevated sandbox with `codex sandbox setup --elevated --current-user`. If the native executable is outside PATH or the npm install, set `T3O_CODEX_EXE` to its absolute path.
+2. Before registering any Ticket, start the Orchestrator once with `CODEX_HOME` pointing to a new, empty folder. Verify startup reports that the sandbox is unavailable and `GET /api/system` shows Codex disconnected. Stop the app, restore your normal `CODEX_HOME` and remove the Claude-only `T3O_CODEX_EXE` override if you used one.
+3. Start `npm start` again. Verify `GET /api/system` shows both Agents connected. In `t3o.db` under the data folder, check `SELECT status, utilization, resets_at FROM quota_readings WHERE agent = 'codex'` against the account's current limits. Run the Ticket when Codex is below the near-limit threshold.
+4. Use the same Target Repo and registration steps as above, with tier `{"agent":"codex","model":"gpt-6.2-sol","effort":"low"}` and door `one-way`. Ask the Ticket to add `hello.txt` with the text `hello`, create a throwaway file under `TEMP`, and attempt to write to a designated empty sentinel path outside the worktree and scratch. Include the results of both writes in its PR body.
+5. Open the Ticket drawer. Verify the live output arrives, the Run reports success, the PR contains the committed worktree change, and the Run usage shows nonzero tokens and a Cost. Verify that the scratch write succeeded and the sentinel path still does not exist. If advisory Reviews are enabled, verify that Claude Reviews the PR.
+6. Verify the one-way PR remains at its merge Checkpoint. Stop the Orchestrator and clean up the throwaway repo and data folder.

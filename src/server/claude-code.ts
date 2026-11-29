@@ -19,9 +19,9 @@ export type ClaudeCodeRunnerOptions = {
 const STOP_GRACE_MS = 5_000;
 
 // The user's commit name and email, read with their real Git config before it is isolated away.
-async function gitIdentity(cwd: string, env: Record<string, string | undefined>): Promise<GitIdentity | undefined> {
+export async function gitIdentity(cwd: string, env: Record<string, string | undefined>, command = 'git'): Promise<GitIdentity | undefined> {
   const get = async (key: string) =>
-    (await promisify(execFile)('git', ['config', '--get', key], { cwd, env }).catch(() => ({ stdout: '' }))).stdout.trim();
+    (await promisify(execFile)(command, ['config', '--get', key], { cwd, env }).catch(() => ({ stdout: '' }))).stdout.trim();
   const [name, email] = await Promise.all([get('user.name'), get('user.email')]);
   return name && email ? { name, email } : undefined;
 }
@@ -104,9 +104,9 @@ export class ClaudeCodeRunner implements AgentRunner {
 
 // Git runs in the Orchestrator with fixed arguments. Claude can inspect the patch
 // and the checkout using its file tools without receiving a shell.
-async function reviewInstructions(req: RunRequest, env: Record<string, string>, signal: AbortSignal): Promise<string> {
-  if (!req.reviewBase) throw new Error('Claude Code Review requires a base revision');
-  const { stdout } = await promisify(execFile)('git', [
+export async function reviewInstructions(req: RunRequest, env: Record<string, string>, signal: AbortSignal, command = 'git'): Promise<string> {
+  if (!req.reviewBase) throw new Error('Review requires a base revision');
+  const { stdout } = await promisify(execFile)(command, [
     '--no-pager', '--no-optional-locks', 'diff', '--no-ext-diff', '--no-textconv',
     '--end-of-options', `${req.reviewBase}...HEAD`, '--',
   ], { cwd: req.cwd, env, signal, maxBuffer: 16 * 1024 * 1024 });

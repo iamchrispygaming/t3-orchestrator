@@ -680,10 +680,15 @@ export class Engine {
     return this.settings();
   }
 
+  recordQuota(event: Extract<RunEvent, { type: 'rate-limit' }>): void {
+    this.quota.record(event);
+  }
+
   // Recover before the quota wake-up dispatches the Ready queue.
-  start(): void {
+  start(initialQuota?: Extract<RunEvent, { type: 'rate-limit' }>): void {
     const { store, clock } = this.deps;
     store.recoverInterruptedRuns(clock.now());
+    if (initialQuota) this.recordQuota(initialQuota);
     this.quota.start();
     for (const ticket of store.reviewingTickets()) {
       const context = ticket.reviewContext ?? this.legacyReviewContext(ticket);
@@ -1414,7 +1419,7 @@ export class Engine {
         const event = step.value;
         if (event.type === 'text') this.emitOutput(ticketId, event.text);
         if (event.type === 'rate-limit') {
-          this.quota.record(event);
+          this.recordQuota(event);
           if (event.status === 'rejected' && event.agent === tier.agent) quotaHit = true;
         }
         if (event.type === 'result' && result === undefined) result = schema.parse(event.result);

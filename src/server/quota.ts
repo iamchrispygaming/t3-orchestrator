@@ -1,7 +1,6 @@
-// The quota component: the last quota reading per Agent, from the rate-limit
-// events Runs and Reviews stream (Claude's in-session events today; the Codex
-// adapter adds its readings later through the same event). It tells the engine
-// which Agents are near their limit and calls back when one frees up.
+// The last quota reading per Agent, from Run and Review events or an account
+// quota refresh. It tells the engine which Agents are near their limit and
+// calls back when one frees up.
 import type { Agent } from '../shared/api.ts';
 import type { RunEvent } from './agent-runner.ts';
 import type { Clock } from './clock.ts';
