@@ -156,7 +156,7 @@ export class Engine {
   private repoLocks = new Map<string, Promise<void>>();
   private labelReadSequence = 0;
   private labelObservations = new Map<number, number>();
-  // An approved merge with conflicting door observations waits for a newer snapshot.
+  // Approved merges waiting on the planned door or on conflicting door observations.
   private pendingMerges = new Map<number, { prNumber: number; read: number }>();
   private decidingMerge = new Set<number>();
   private deps: EngineDeps;
@@ -388,9 +388,11 @@ export class Engine {
       const issue = snapshot.issues.find((i) => i.number === ticket.issueNumber);
       if (!issue || read < (this.labelObservations.get(ticket.id) ?? 0)) continue;
       this.labelObservations.set(ticket.id, read);
-      this.applyLabels(ticket, { door: doorFromLabels(issue.labels), tier: tierFromLabels(issue.labels) });
+      const updated = this.applyLabels(ticket, { door: doorFromLabels(issue.labels), tier: tierFromLabels(issue.labels) });
       const pending = this.pendingMerges.get(ticket.id);
-      if (pending && read > pending.read) this.track(this.decideMerge(ticket.id, pending.prNumber));
+      if (pending && read > pending.read && (updated.state !== 'awaiting-merge' || updated.door === 'two-way')) {
+        this.track(this.decideMerge(ticket.id, pending.prNumber));
+      }
     }
     this.schedule();
   }
@@ -426,7 +428,7 @@ export class Engine {
 
   // Auto-merges a Ticket every Agent called Two-way only when a fresh label read and
   // the stored door both say two-way. Both one-way: the merge Checkpoint. Any
-  // disagreement waits for a newer snapshot before taking another fresh reading.
+  // disagreement needs a newer snapshot before taking another fresh reading.
   private async decideMerge(id: number, prNumber: number): Promise<void> {
     if (this.decidingMerge.has(id)) return;
     this.decidingMerge.add(id);
@@ -434,29 +436,40 @@ export class Engine {
       const { store, github } = this.deps;
       const ticket = store.getTicket(id)!;
       const repo = store.getTargetRepo(ticket.repoId)!;
+      // CI may have changed while an approved Ticket waited at the Checkpoint.
       if (ticket.state === 'merged') return;
-      const read = this.beginLabelRead();
-      const { labels } = await github.getIssue(repo.owner, repo.name, ticket.issueNumber);
-      const stored = store.getTicket(id)!;
-      if (stored.state === 'merged') return;
-      const latest = this.labelObservations.get(id) ?? 0;
-      if (read > latest) this.labelObservations.set(id, read);
-      // With no door label, the planned door stands.
-      const fresh = doorFromLabels(labels) ?? stored.door;
-      if (stored.door === 'one-way' && (fresh === 'one-way' || latest > read)) {
+      const head = ticket.publishedHead;
+      if (!head) return this.awaitMerge(ticket, 'Awaiting merge');
+      if (ticket.state === 'awaiting-merge') {
+        const checks = await github.getChecks(repo.owner, repo.name, head);
+        if (checks !== 'success') return;
+      }
+      while (store.getTicket(id)!.state !== 'merged') {
+        const read = this.beginLabelRead();
+        const { labels } = await github.getIssue(repo.owner, repo.name, ticket.issueNumber);
+        const stored = store.getTicket(id)!;
+        if (stored.state === 'merged') return;
+        const latest = this.labelObservations.get(id) ?? 0;
+        if (read > latest) this.labelObservations.set(id, read);
+        // With no door label, the planned door stands.
+        const fresh = doorFromLabels(labels) ?? stored.door;
+        if (stored.door === 'one-way' && (fresh === 'one-way' || latest > read)) {
+          this.pendingMerges.set(id, { prNumber, read });
+          if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
+          return;
+        }
+        if (fresh !== stored.door) {
+          // A changed poll already reconciled newer labels during this read. Its
+          // decision could not run while this one held the per-Ticket guard.
+          if (latest > read) continue;
+          this.pendingMerges.set(id, { prNumber, read });
+          return;
+        }
         this.pendingMerges.delete(id);
-        this.awaitMerge(stored, 'Awaiting merge');
+        await github.mergePullRequest(repo.owner, repo.name, prNumber, 'squash', head);
+        await this.merged(stored);
         return;
       }
-      if (fresh !== stored.door) {
-        this.pendingMerges.set(id, { prNumber, read });
-        return;
-      }
-      this.pendingMerges.delete(id);
-      if (!stored.publishedHead) return this.awaitMerge(stored, 'Awaiting merge');
-      await github.mergePullRequest(repo.owner, repo.name, prNumber, 'squash', stored.publishedHead);
-
-      await this.merged(stored);
     } finally {
       this.decidingMerge.delete(id);
     }

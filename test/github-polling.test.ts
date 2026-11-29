@@ -74,8 +74,9 @@ describe('following GitHub by polling', () => {
         return done(holds.get(key)?.oneWay ? { door: 'one-way' } : {});
       });
       agent.script('review', async (req) => {
-        await holds.get(`review:${basename(join(req.cwd, '..', '..'))}#${basename(req.cwd)}`)?.promise;
-        return approve();
+        const held = holds.get(`review:${basename(join(req.cwd, '..', '..'))}#${basename(req.cwd)}`);
+        await held?.promise;
+        return approve(held?.oneWay ? { door: 'one-way' } : {});
       });
     }
 
@@ -564,7 +565,7 @@ describe('following GitHub by polling', () => {
     expect(github.calls.filter((call) => call.method === 'mergePullRequest')).toEqual([]);
   });
 
-  it('keeps an unchanged probe to one call when an older one-way read deferred a merge', async () => {
+  it('rechecks merge eligibility after an older one-way read settles, without another repo change', async () => {
     const widgets = await addRepo('widgets');
     const ticket = await register(widgets, 7, { door: 'one-way', labels: ['door:one-way'], holdReview: true });
     while (!reviewStarted('widgets', 7)) await settle();
@@ -574,17 +575,60 @@ describe('following GitHub by polling', () => {
 
     github.setLabels('acme', 'widgets', 7, ['door:two-way']);
     await poll(); // a changed poll stores two-way
-    read.release(); // disagrees with the stored door: the merge waits
+    expect((await api.getTicket(ticket.id)).door).toBe('two-way');
+    const confirmation = releaseInTeardown(github.holdGetIssue('acme', 'widgets', 7));
+    let confirming = false;
+    void confirmation.arrived.then(() => (confirming = true));
+    read.release();
     await settle();
+    expect(confirming).toBe(true);
+    expect(github.pulls('acme', 'widgets')[0]).toMatchObject({ merged: false });
+
     github.calls.length = 0;
     await poll(); // unchanged
-
     expect(github.calls.map((c) => c.method)).toEqual(['detectChanges']);
-    expect((await api.getTicket(ticket.id)).state).toBe('reviewing');
 
-    github.setLabels('acme', 'widgets', 7, ['door:two-way', 'priority']);
+    confirmation.release();
+    await settle();
+    expect((await api.getTicket(ticket.id)).state).toBe('merged');
+    expect(github.pulls('acme', 'widgets')[0]).toMatchObject({ merged: true, mergeMethod: 'squash' });
+  });
+
+  for (const veto of [null, 'Agent', 'Reviewer'] as const) {
+    it(`reconciles a Two-way label at the merge Checkpoint (${veto ? `${veto} veto` : 'planned door only'})`, async () => {
+      const widgets = await addRepo('widgets');
+      const ticket = await register(widgets, 7, {
+        door: 'one-way', labels: ['door:one-way'], hold: veto === 'Agent', holdReview: veto === 'Reviewer',
+      });
+      if (veto) {
+        const held = holds.get(veto === 'Agent' ? 'widgets#7' : 'review:widgets#7')!;
+        held.oneWay = true;
+        held.release();
+      }
+      await reached(ticket.id, (t) => t.state === 'awaiting-merge');
+      expect(github.pulls('acme', 'widgets')[0]).toMatchObject({ merged: false });
+
+      github.setLabels('acme', 'widgets', 7, ['door:two-way']);
+      await poll();
+
+      expect(await api.getTicket(ticket.id)).toMatchObject({
+        door: 'two-way', state: veto ? 'awaiting-merge' : 'merged',
+      });
+      expect(github.pulls('acme', 'widgets')[0]).toMatchObject({ merged: !veto });
+    });
+  }
+
+  it('keeps a Ticket at the merge Checkpoint when CI is no longer green', async () => {
+    const widgets = await addRepo('widgets');
+    const ticket = await register(widgets, 7, { door: 'one-way', labels: ['door:one-way'] });
+    await reached(ticket.id, (t) => t.state === 'awaiting-merge');
+
+    github.setChecks('acme', 'widgets', 'failure');
+    github.setLabels('acme', 'widgets', 7, ['door:two-way']);
     await poll();
-    await reached(ticket.id, (t) => t.state === 'merged');
+
+    expect(await api.getTicket(ticket.id)).toMatchObject({ door: 'two-way', state: 'awaiting-merge' });
+    expect(github.calls.filter((c) => c.method === 'mergePullRequest')).toEqual([]);
   });
 
   it('keeps a re-routed Ticket\'s prepared worktree across a restart and starts its Run there', async () => {
