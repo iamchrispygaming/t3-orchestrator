@@ -10,7 +10,7 @@ Builds [Spec: T3 Orchestrator v1](https://github.com/iamchrispygaming/t3-orchest
   gh issue list --label ready-for-agent --state open --search "no:assignee" --json number,title
   gh api repos/{owner}/{repo}/issues/<n> --jq .issue_dependencies_summary.blocked_by   # 0 = unblocked
   ```
-  Order: lowest issue number first.
+  Order: the **first real Run** critical path first (#83 real entry point, then #43 real GitHub client and its blockers, then #126 connecting the Claude Code adapter), then lowest issue number. Issues labelled `later` are never in the frontier.
 - **Claim**: `gh issue edit <n> --add-assignee @me`, done before any work so parallel workers skip it.
 - **Door**: the merge-danger call from the `engineering/pr` skill. **Two-way** = cheap to walk back; **one-way** = destructive or hard to reverse (migrations of real data, public API removal, anything you can't simply revert).
 
@@ -22,7 +22,7 @@ If no open or closed issue links the Spec as a build ticket, follow `engineering
 
 ### 2. Fill the slots
 
-Run the frontier query. Claim up to **3** frontier tickets (fewer if fewer exist) and give each to a worker (a subagent, or a separate session if this tool has no subagents; if neither exists, work them yourself one at a time). Each worker gets its own git worktree and branch `build/<n>-<slug>` from the latest `main`, and this brief:
+Run the frontier query. Claim up to **2** frontier tickets, in different parts of the code where possible (parallel engine PRs force rebases and fresh reviews) (fewer if fewer exist) and give each to a worker (a subagent, or a separate session if this tool has no subagents; if neither exists, work them yourself one at a time). Each worker gets its own git worktree and branch `build/<n>-<slug>` from the latest `main`, and this brief:
 
 > Implement GitHub issue #<n> following `engineering/implement` and `engineering/tdd` (paths in `docs/agents/where-things-live.md`; read `AGENTS.md`, `GLOSSARY.md` and `docs/adr/` first). Open a PR whose body follows `engineering/pr`, including the door call, with `Closes #<n>`. Report back: PR URL, door (one-way / two-way), test command and result.
 
@@ -32,11 +32,11 @@ Done when every claimed ticket has a worker running.
 
 Code is always reviewed by a **reviewer**: a fresh agent that did not write it and starts with no memory of the work (on a different model from the worker when the tool offers one). The lead never reviews either. When a worker reports green tests, start a reviewer with this brief:
 
-> Review PR <url> for issue #<n> following `engineering/code-review` (paths in `docs/agents/where-things-live.md`; read `AGENTS.md`, `GLOSSARY.md`, `docs/adr/` and the Spec first). You only read: change no code. Block only on (a) an acceptance criterion of the ticket that isn't met, or (b) a defect that could lose the user's work or data, or merge or push something wrong. File every other finding as a new build ticket (`ready-for-agent`, sub-issue of the Spec, body linking the Spec and this PR) instead of blocking on it. Post your findings as one PR comment, marking each **blocking** or **follow-up #<n>**, and give a verdict: **approve** (no blocking findings) or **changes needed**, plus your own door call (one-way / two-way).
+> Review PR <url> for issue #<n> following `engineering/code-review` (paths in `docs/agents/where-things-live.md`; read `AGENTS.md`, `GLOSSARY.md`, `docs/adr/` and the Spec first). You only read: change no code. Block only on (a) an acceptance criterion of the ticket that isn't met, or (b) a defect that could lose the user's work or data, or merge or push something wrong. List every other finding in the same comment as a **note**; don't file tickets for them (the lead files one only for something serious). Post your findings as one PR comment, marking each **blocking** or **note**, and give a verdict: **approve** (no blocking findings) or **changes needed**, plus your own door call (one-way / two-way).
 
 Done when the reviewer has posted its comment and verdict.
 
-The narrow bar is the user's decision (2026-11-28): reviewers kept finding fresh edge cases every round, so tickets ran out of rounds without the acceptance criteria being in doubt. Edge cases still get built, as follow-up tickets.
+The narrow bar is the user's decision (2026-11-28): reviewers kept finding fresh edge cases every round, so tickets ran out of rounds without the acceptance criteria being in doubt. Edge cases are noted in the PR, not filed as tickets: on 2026-11-29 the user parked 44 reviewer-filed follow-ups under the `later` label (out of the frontier) because they were growing faster than tickets closed.
 
 ### 4. Land each reviewed PR
 
