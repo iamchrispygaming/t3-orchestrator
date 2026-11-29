@@ -3,7 +3,7 @@
 import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startOrchestrator, WEB_ROOT } from '../src/server/main.ts';
+import { main, WEB_ROOT } from '../src/server/main.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const sources = ['src/web', 'src/shared', 'vite.config.ts', 'package-lock.json'].map((p) => join(root, p));
@@ -22,4 +22,4 @@ if (built < Math.max(...sources.map(newestChange))) {
   await build({ configFile: join(root, 'vite.config.ts'), logLevel: 'warn' });
 }
 
-startOrchestrator({ open: process.env.T3O_NO_OPEN !== '1' });
+await main({ open: process.env.T3O_NO_OPEN !== '1' });
