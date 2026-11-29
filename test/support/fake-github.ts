@@ -12,6 +12,7 @@ import type {
   RepoInfo,
   RepoSnapshot,
 } from '../../src/server/github.ts';
+import { PullRequestHeadChanged } from '../../src/server/github.ts';
 import { git } from './git.ts';
 
 export type FakePullRequest = NewPullRequest & {
@@ -53,8 +54,22 @@ export class FakeGitHub implements GitHub {
   readonly calls: { method: keyof GitHub; repo: string }[] = [];
   private repos = new Map<string, FakeRepo>();
   private nextNumber = 1000;
+
+  async reopenPullRequest(owner: string, name: string, number: number): Promise<void> {
+    this.maybeFail('reopenPullRequest');
+    const pull = this.pull(owner, name, number);
+    if (pull.merged) throw new Error(`PR #${number} was merged`);
+    pull.state = 'open';
+    this.repo(owner, name).version++;
+  }
+
+  closePullRequest(owner: string, name: string, number: number): void {
+    this.openPull(owner, name, number).state = 'closed';
+    this.repo(owner, name).version++;
+  }
   private subIssueUnavailable = false;
   private checksHeld: PromiseWithResolvers<void> | undefined;
+  private checksRequested: PromiseWithResolvers<void> | undefined;
   private issueGate: Promise<void> | null = null;
   private issueLookupStarted: (() => void) | null = null;
   private issueHolds: (Hold & { key: string; skip: number })[] = [];
@@ -135,13 +150,16 @@ export class FakeGitHub implements GitHub {
   }
 
   // Until released, CI on every repo stays unfinished: getChecks does not answer.
-  holdChecks(): void {
+  holdChecks(): Promise<void> {
     if (!this.checksHeld) this.checksHeld = Promise.withResolvers<void>();
+    this.checksRequested ??= Promise.withResolvers<void>();
+    return this.checksRequested.promise;
   }
 
   releaseChecks(): void {
     this.checksHeld?.resolve();
     this.checksHeld = undefined;
+    this.checksRequested = undefined;
   }
 
   // CI status for every ref, as GitHub would report it "now".
@@ -351,6 +369,7 @@ export class FakeGitHub implements GitHub {
   async getChecks(owner: string, name: string, _ref: string): Promise<ChecksState> {
     this.record('getChecks', owner, name);
     this.maybeFail('getChecks');
+    this.checksRequested?.resolve();
     while (this.checksHeld) await this.checksHeld.promise;
     return this.repo(owner, name).checks;
   }
@@ -366,7 +385,9 @@ export class FakeGitHub implements GitHub {
     this.maybeFail('mergePullRequest');
     const pr = this.openPull(owner, name, number);
     if (pr.draft) throw new Error(`PR #${number} is still a draft`);
-    if (git(this.repo(owner, name).info.cloneUrl, 'rev-parse', pr.head) !== expectedHead) throw new Error('PR head moved');
+    if (git(this.repo(owner, name).info.cloneUrl, 'rev-parse', `refs/heads/${pr.head}`) !== expectedHead) {
+      throw new PullRequestHeadChanged();
+    }
     this.merge(owner, name, pr, method);
   }
 
@@ -404,6 +425,7 @@ export class FakeGitHub implements GitHub {
       pullRequests: [...repo.pulls].reverse().map((p) => ({
         number: p.number,
         head: p.head,
+        base: p.base,
         state: p.merged ? 'merged' : p.state,
         closingIssues: closingIssues(owner, name, p.body),
       })),

@@ -8,12 +8,14 @@ import {
   serverEventSchema,
   settingsSchema,
   systemStatusSchema,
+  takeoverSchema,
   targetRepoSchema,
   ticketDetailSchema,
   ticketSchema,
   type AddTargetRepoRequest,
   type EditPlanDraftRequest,
   type ListTicketsQuery,
+  type ModelTier,
   type RegisterApprovedPlanRequest,
   type RegisterTicketRequest,
   type ReplyToPlanRequest,
@@ -65,6 +67,15 @@ export function createApiClient(fetchFn: FetchFn) {
     },
     async resumeTicket(id: number) {
       return ticketSchema.parse(await post(`/api/tickets/${id}/resume`, {}));
+    },
+    async stopTicket(id: number) {
+      return ticketSchema.parse(await post(`/api/tickets/${id}/stop`, {}));
+    },
+    async retryTicket(id: number, tier: ModelTier) {
+      return ticketSchema.parse(await post(`/api/tickets/${id}/retry`, { tier }));
+    },
+    async takeOverTicket(id: number) {
+      return takeoverSchema.parse(await post(`/api/tickets/${id}/take-over`, {}));
     },
     async getTicket(id: number) {
       return ticketDetailSchema.parse(await call(`/api/tickets/${id}`));

@@ -10,7 +10,11 @@ export const DEFAULT_LADDER: ModelTier[] = [
   { agent: 'codex', model: 'gpt-6.2-astra', effort: 'high' },
 ];
 
-export const DEFAULT_ESCALATION_SETTINGS: EscalationSettings ={ ladder: DEFAULT_LADDER, runTimeLimitMinutes: 60 };
+export const DEFAULT_ESCALATION_SETTINGS: EscalationSettings = {
+  ladder: DEFAULT_LADDER,
+  runTimeLimitMinutes: 60,
+  ciWaitMinutes: 60,
+};
 
 export function tierLabel(tier: ModelTier): string {
   return `${tier.agent}:${tier.model}/${tier.effort}`;

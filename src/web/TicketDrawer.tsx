@@ -1,7 +1,7 @@
 // The Ticket drawer: Run history (which Model Tier tried, why it failed),
 // Reviews and the full live output.
 import { useEffect, useRef, useState } from 'react';
-import type { Ticket, TicketDetail } from '../shared/api.ts';
+import type { ModelTier, Ticket, TicketDetail } from '../shared/api.ts';
 import { AgentIcon, Icon } from './icons.tsx';
 import { api, onOutput } from './live.ts';
 import { DoorTag, PrLink, StatusPill } from './TicketsPage.tsx';
@@ -21,6 +21,8 @@ const RUN_OUTCOMES: Record<NonNullable<TicketDetail['runs'][number]['outcome']>,
   'review-rejected': 'changes still needed after fix-up',
   'quota-hit': 'hit its quota (no tier used)',
   interrupted: 'cut short (no tier used)',
+  stopped: 'stopped by the user',
+  'ci-timed-out': 'CI timed out',
 };
 
 const VERDICTS: Record<NonNullable<TicketDetail['reviews'][number]['verdict']>, string> = {
@@ -98,6 +100,7 @@ export function TicketDrawer({ ticket, onClose }: { ticket: Ticket; onClose: () 
         {ticket.state === 'awaiting-merge' && detail?.reviews.at(-1)?.verdict === 'unclear' && (
           <p className="text-sm text-amber-300">Review couldn't run</p>
         )}
+        <HandbackActions key={ticket.id} ticket={ticket} takeover={detail?.takeover} />
         <section>
           <h3 className="mb-1.5 text-xs font-semibold tracking-wider text-dim uppercase">Runs</h3>
           {detail?.runs.length ? (
@@ -150,5 +153,81 @@ export function TicketDrawer({ ticket, onClose }: { ticket: Ticket; onClose: () 
         </div>
       </div>
     </aside>
+  );
+}
+
+function HandbackActions({ ticket, takeover }: { ticket: Ticket; takeover: TicketDetail['takeover'] }) {
+  const [ladder, setLadder] = useState<ModelTier[]>([]);
+  const [selected, setSelected] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (ticket.state !== 'handback') return;
+    let current = true;
+    setError('');
+    void api.getSettings().then(({ ladder }) => {
+      if (!current) return;
+      setLadder(ladder);
+      setSelected(String(Math.max(0, ladder.findIndex((tier) => tierLabel(tier) === tierLabel(ticket.tier)))));
+    }, (reason: Error) => {
+      if (current) setError(reason.message);
+    });
+    return () => { current = false; };
+  }, [ticket.state, ticket.tier]);
+
+  async function act(action: () => Promise<unknown>) {
+    setBusy(true);
+    setError('');
+    try {
+      await action();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const button = 'rounded-md border border-line px-3 py-1.5 hover:bg-white/10 disabled:opacity-50';
+  const tier = selected === '' ? undefined : ladder[Number(selected)];
+  return (
+    <>
+      {ticket.state === 'running' && (
+        <div>
+          <button type="button" className={button} disabled={busy} onClick={() => void act(() => api.stopTicket(ticket.id))}>
+            Stop Run
+          </button>
+        </div>
+      )}
+      {ticket.state === 'handback' && (
+        <section className="space-y-2 text-sm">
+          <p className="whitespace-pre-wrap text-red-300">{ticket.handbackReason}</p>
+          <div className="flex flex-wrap gap-2">
+            <select
+              aria-label="Retry Model Tier"
+              className="rounded-md border border-line bg-[#18181b] px-2"
+              value={selected}
+              disabled={busy || !ladder.length}
+              onChange={(event) => setSelected(event.target.value)}
+            >
+              {ladder.map((choice, index) => <option key={tierLabel(choice)} value={index}>{tierLabel(choice)}</option>)}
+            </select>
+            <button type="button" className={button} disabled={busy || !tier} onClick={() => tier && void act(() => api.retryTicket(ticket.id, tier))}>
+              Retry
+            </button>
+            <button type="button" className={button} disabled={busy} onClick={() => void act(() => api.takeOverTicket(ticket.id))}>
+              Take over
+            </button>
+          </div>
+        </section>
+      )}
+      {ticket.state === 'taken-over' && takeover && (
+        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
+          <dt className="text-mute">Worktree</dt><dd className="break-all font-mono">{takeover.worktree}</dd>
+          <dt className="text-mute">Branch</dt><dd className="break-all font-mono">{takeover.branch}</dd>
+        </dl>
+      )}
+      {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+    </>
   );
 }
