@@ -5,6 +5,7 @@
 // Ticket's Agent has a free slot, in queue order; then Running -> Reviewing ->
 // Merged or Awaiting merge. A failed Run goes back to Ready one Model Tier up;
 // failing at the top is a Handback.
+// Polling GitHub picks up external merges and model and door label edits.
 import { z } from 'zod';
 import {
   escalationSettingsSchema,
@@ -35,7 +36,8 @@ import {
 } from './agent-runner.ts';
 import type { Clock } from './clock.ts';
 import { deleteRunLogs } from './data-folder.ts';
-import type { FailedJob, GitHub, IssueRef, NewIssue } from './github.ts';
+import type { FailedJob, GitHub, IssueRef, NewIssue, RepoSnapshot } from './github.ts';
+import { doorFromLabels, tierFromLabels } from './labels.ts';
 import { DEFAULT_ESCALATION_SETTINGS, nextTier, nextTierOf, otherAgent, reviewerTier, tierLabel } from './ladder.ts';
 import type { Notifier } from './notifier.ts';
 import { Quota } from './quota.ts';
@@ -90,6 +92,9 @@ type RunEnd =
 function mostCautious(...calls: Call[]): Door {
   return calls.every((c) => c === 'two-way') ? 'two-way' : 'one-way';
 }
+
+const sameTier = (a: ModelTier, b: ModelTier) =>
+  a.agent === b.agent && a.model === b.model && a.effort === b.effort;
 
 export function branchName(issueNumber: number, title: string): string {
   const slug = title
@@ -149,6 +154,11 @@ export class Engine {
   private waitingReviews = new Set<() => void>();
   private fixUps = new Map<number, { head: string; findings: string }>();
   private repoLocks = new Map<string, Promise<void>>();
+  private labelReadSequence = 0;
+  private labelObservations = new Map<number, number>();
+  // Approved merges waiting on the planned door or on conflicting door observations.
+  private pendingMerges = new Map<number, { prNumber: number; read: number }>();
+  private decidingMerge = new Set<number>();
   private deps: EngineDeps;
   private quota: Quota;
 
@@ -360,6 +370,120 @@ export class Engine {
     return { ...plan, tickets };
   }
 
+  beginLabelRead(): number {
+    return ++this.labelReadSequence;
+  }
+
+  // Applies one read of a Target Repo from GitHub to its Tickets. Matched by
+  // repo and issue number together: Target Repos can share issue numbers.
+  reconcile(repoId: number, snapshot: RepoSnapshot, read: number): boolean {
+    const { store } = this.deps;
+    let fullyReconciled = true;
+    for (const ticket of store.listTickets().filter((t) => t.repoId === repoId)) {
+      if (ticket.state === 'merged') continue;
+      const pr = snapshot.pullRequests.find((p) => p.number === ticket.prNumber);
+      if (pr?.state === 'merged') {
+        this.track(this.merged(ticket));
+        continue;
+      }
+      const issue = snapshot.issues.find((i) => i.number === ticket.issueNumber);
+      if (!issue) continue;
+      if (read < (this.labelObservations.get(ticket.id) ?? 0)) {
+        fullyReconciled = false;
+        continue;
+      }
+      const updated = this.recordLabels(ticket, issue.labels, read);
+      const pending = this.pendingMerges.get(ticket.id);
+      if (pending && read > pending.read && (updated.state !== 'awaiting-merge' || updated.door === 'two-way')) {
+        this.track(this.decideMerge(ticket.id, pending.prNumber));
+      }
+    }
+    this.schedule();
+    return fullyReconciled;
+  }
+
+  private recordLabels(ticket: StoredTicket, labels: string[], read: number): StoredTicket {
+    this.labelObservations.set(ticket.id, read);
+    return this.applyLabels(ticket, { door: doorFromLabels(labels), tier: tierFromLabels(labels) });
+  }
+
+  // A door label edited before merge replaces the planned door. A model label edited
+  // before the first Run re-routes the Ticket; after it, Escalation owns the tier.
+  private applyLabels(ticket: StoredTicket, read: { door: Door | null; tier: ModelTier | null }): StoredTicket {
+    const { store } = this.deps;
+    const change: { door?: Door; tier?: ModelTier } = {};
+    const { door, tier } = read;
+    if (door && door !== ticket.door) change.door = door;
+    if (tier && !sameTier(tier, ticket.tier) && store.listRuns(ticket.id).length === 0) change.tier = tier;
+    if (!change.door && !change.tier) return ticket;
+    store.updateTicket(ticket.id, change);
+    this.emit(ticket.id);
+    return store.getTicket(ticket.id)!;
+  }
+
+  // Polls can be up to an interval old, so the first Run's tier comes from a fresh
+  // label read (the auto-merge reads its own; see decideMerge).
+  private async refreshLabels(id: number): Promise<StoredTicket> {
+    const { store, github } = this.deps;
+    const ticket = store.getTicket(id)!;
+    const repo = store.getTargetRepo(ticket.repoId)!;
+    const read = this.beginLabelRead();
+    const { labels } = await github.getIssue(repo.owner, repo.name, ticket.issueNumber);
+    const current = store.getTicket(id)!;
+    // Compare when reads started so an older response cannot overwrite newer labels.
+    if (current.state === 'merged' || read < (this.labelObservations.get(id) ?? 0)) return current;
+    return this.recordLabels(current, labels, read);
+  }
+
+  // Auto-merges a Ticket every Agent called Two-way only when a fresh label read and
+  // the stored door both say two-way. Both one-way: the merge Checkpoint. Any
+  // disagreement needs a newer snapshot before taking another fresh reading.
+  private async decideMerge(id: number, prNumber: number): Promise<void> {
+    if (this.decidingMerge.has(id)) return;
+    this.decidingMerge.add(id);
+    try {
+      const { store, github } = this.deps;
+      const ticket = store.getTicket(id)!;
+      const repo = store.getTargetRepo(ticket.repoId)!;
+      // CI may have changed while an approved Ticket waited at the Checkpoint.
+      if (ticket.state === 'merged') return;
+      const head = ticket.publishedHead;
+      if (!head) return this.awaitMerge(ticket, 'Awaiting merge');
+      if (ticket.state === 'awaiting-merge') {
+        const checks = await github.getChecks(repo.owner, repo.name, head);
+        if (checks !== 'success') return;
+      }
+      while (store.getTicket(id)!.state !== 'merged') {
+        const read = this.beginLabelRead();
+        const { labels } = await github.getIssue(repo.owner, repo.name, ticket.issueNumber);
+        const stored = store.getTicket(id)!;
+        if (stored.state === 'merged') return;
+        const latest = this.labelObservations.get(id) ?? 0;
+        if (read > latest) this.recordLabels(stored, labels, read);
+        // With no door label, the planned door stands.
+        const fresh = doorFromLabels(labels) ?? stored.door;
+        if (stored.door === 'one-way' && (fresh === 'one-way' || latest > read)) {
+          this.pendingMerges.set(id, { prNumber, read });
+          if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
+          return;
+        }
+        if (fresh !== stored.door) {
+          // A changed poll already reconciled newer labels during this read. Its
+          // decision could not run while this one held the per-Ticket guard.
+          if (latest > read) continue;
+          this.pendingMerges.set(id, { prNumber, read });
+          return;
+        }
+        this.pendingMerges.delete(id);
+        await github.mergePullRequest(repo.owner, repo.name, prNumber, 'squash', head);
+        await this.merged(stored);
+        return;
+      }
+    } finally {
+      this.decidingMerge.delete(id);
+    }
+  }
+
   parallelLimits(): ParallelLimits {
     return this.deps.store.parallelLimits();
   }
@@ -423,6 +547,8 @@ export class Engine {
   }
 
   private setState(id: number, state: TicketState): void {
+    // A Ticket merged on GitHub stays Merged, whatever its in-flight work does next.
+    if (this.deps.store.getTicket(id)!.state === 'merged') return;
     this.deps.store.updateTicket(id, { state });
     this.emit(id);
   }
@@ -481,6 +607,13 @@ export class Engine {
     this.schedule();
   }
 
+  // Takes one of the Agent's slots if it has one free.
+  private takeSlot(agent: Agent): boolean {
+    if (this.slotsInUse[agent] >= this.deps.store.parallelLimits()[agent]) return false;
+    this.slotsInUse[agent]++;
+    return true;
+  }
+
   private freeSlot(agent: Agent): void {
     this.slotsInUse[agent]--;
     this.schedule();
@@ -491,7 +624,10 @@ export class Engine {
   // Ticket's blockers from GitHub, the same evidence registration uses.
   private async merged(ticket: StoredTicket): Promise<void> {
     const { store, github } = this.deps;
+    if (store.getTicket(ticket.id)!.state === 'merged') return;
     this.setState(ticket.id, 'merged');
+    this.pendingMerges.delete(ticket.id);
+    this.labelObservations.delete(ticket.id);
     for (const waiting of store.waitingTickets()) {
       try {
         const repo = store.getTargetRepo(waiting.repoId)!;
@@ -527,6 +663,7 @@ export class Engine {
       return;
     }
     const end = await this.run(id, repo);
+    if (store.getTicket(id)!.state === 'merged') return;
     switch (end.kind) {
       case 'stopped':
         return; // the Run record stays open; restart recovery (#34) redoes it at the same tier
@@ -558,6 +695,7 @@ export class Engine {
   // Exactly one Model Tier up per failure. At the top of the Ladder: Handback.
   private escalate(id: number, outcome: RunOutcomeKind, reason: string): void {
     const ticket = this.deps.store.getTicket(id)!;
+    if (ticket.state === 'merged') return;
     const next = nextTier(this.settings().ladder, ticket.tier);
     if (!next) {
       const handbackReason = `Failed at ${tierLabel(ticket.tier)}, the most capable Model Tier on the Ladder (${outcome}): ${reason}`;
@@ -575,7 +713,9 @@ export class Engine {
   // Orchestrator pushes, opens the PR and waits on CI.
   private async run(id: number, repo: TargetRepo): Promise<RunEnd> {
     const { store, github, clock, log } = this.deps;
-    const ticket = store.getTicket(id)!;
+    const firstRun = store.listRuns(id).length === 0;
+    let ticket = store.getTicket(id)!;
+    let slotAgent = ticket.tier.agent;
     const workspace = new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name);
     const { runTimeLimitMinutes } = this.settings();
     const fixUp = this.fixUps.get(id);
@@ -608,6 +748,25 @@ export class Engine {
       // Quota may have changed while the worktree was prepared: decide again before the
       // Agent starts. The worktree stays as it is; nothing has run in it.
       if (!folders || !canStart()) return { kind: 'requeue' };
+      if (firstRun) {
+        // The tier is decided only now, so an edit made during worktree setup still counts.
+        ticket = await this.refreshLabels(id);
+        const routed = this.route(ticket);
+        if (!routed) return { kind: 'requeue' };
+        if (routed.agent !== slotAgent) {
+          // Re-routed to the other Agent: switch to one of its slots, or wait Ready for
+          // one, keeping the prepared worktree.
+          if (!this.takeSlot(routed.agent)) return { kind: 'requeue' };
+          const previous = slotAgent;
+          slotAgent = routed.agent;
+          this.freeSlot(previous);
+        }
+        if (tierLabel(routed) !== tierLabel(ticket.tier)) {
+          store.updateTicket(id, { tier: routed });
+          ticket = store.getTicket(id)!;
+        }
+      }
+      if (store.getTicket(id)!.state === 'merged') return { kind: 'not-a-failure' };
       const instructions = fixUp
         ? `${runInstructions(ticket, null)}\n\n## Review feedback\n\n${fixUp.findings}\n\nAddress these findings on the current branch and commit the fix.`
         : runInstructions(ticket, store.lastFailureNote(id));
@@ -616,12 +775,19 @@ export class Engine {
       this.emit(id);
       agentEnd = await this.runAgent('run', id, ticket.tier, folders, runOutcomeSchema, instructions, runTimeLimitMinutes);
     } finally {
-      this.freeSlot(ticket.tier.agent);
+      this.freeSlot(slotAgent);
     }
     const endedAt = clock.now();
     // Usage is kept whatever the outcome, a quota hit's and a crash's included.
     if (agentEnd.usage) store.recordRunUsage(runId, priced(ticket.tier, agentEnd.usage));
     if (agentEnd.kind === 'stopped') return { kind: 'stopped' };
+    const mergedOnGitHub = () => store.getTicket(id)!.state === 'merged';
+    const interruptedByMerge = (): RunEnd => {
+      store.endRun(runId, endedAt, 'interrupted', 'the Ticket was merged on GitHub meanwhile');
+      this.emit(id);
+      return { kind: 'not-a-failure' };
+    };
+    if (mergedOnGitHub()) return interruptedByMerge();
     if (agentEnd.kind === 'quota-hit') {
       store.updateTicket(id, { quotaHold: 'same-tier' });
       store.endRun(runId, endedAt, 'quota-hit', "the Agent's quota ran out mid-Run");
@@ -636,6 +802,7 @@ export class Engine {
     }
 
     const fail = (outcome: RunOutcomeKind, reason: string, diagnostics: Diagnostics = {}): RunEnd => {
+      if (mergedOnGitHub()) return interruptedByMerge();
       store.endRun(runId, endedAt, outcome, reason, failureNote(ticket.tier, outcome, reason, diagnostics));
       this.emit(id);
       return { kind: 'failed', outcome, reason };
@@ -656,14 +823,21 @@ export class Engine {
       // Whatever the Run's outcome, its commits go up: the PR opens as a draft
       // after the first Run with commits, and later Runs force-push the branch.
       const commits = await workspace.commitsAhead(ticket.branch, repo.defaultBranch);
+      if (mergedOnGitHub()) return interruptedByMerge();
       let head: string | undefined;
       let prNumber = ticket.prNumber;
       if (commits > 0) {
         head = await workspace.push(ticket.branch, ticket.publishedHead);
+        if (mergedOnGitHub()) return interruptedByMerge();
         store.updateTicket(id, { publishedHead: head });
         if (prNumber === null) {
           const run = agentEnd.kind === 'result' ? agentEnd.result : undefined;
           prNumber = await this.openDraftPullRequest(ticket, repo, run);
+          // A poll may have seen a merge before creation returned the PR number.
+          // Read that exact PR once, then let polling track the recorded number.
+          const pr = await github.getPullRequest(repo.owner, repo.name, prNumber);
+          if (pr.state === 'merged') await this.merged(ticket);
+          if (mergedOnGitHub()) return interruptedByMerge();
         }
       }
 
@@ -696,6 +870,7 @@ export class Engine {
       }
 
       const checks = await github.getChecks(repo.owner, repo.name, head);
+      if (mergedOnGitHub()) return interruptedByMerge();
       if (checks === 'failure') {
         // Red CI is the failure; the job names and log tails are best effort.
         let failedJobs: FailedJob[] = [];
@@ -710,11 +885,14 @@ export class Engine {
       if (checks !== 'success') throw new NotYetHandled(`CI is ${checks}`); // CI wait comes with #30
 
       await github.updatePullRequest(repo.owner, repo.name, prNumber, { body: this.pullRequestBody(ticket, run) });
+      if (mergedOnGitHub()) return interruptedByMerge();
       await github.markPullRequestReady(repo.owner, repo.name, prNumber);
+      if (mergedOnGitHub()) return interruptedByMerge();
       store.endRun(runId, endedAt, 'done', null);
       this.emit(id);
       return { kind: 'succeeded', run, runId, prNumber, head };
     } catch (error) {
+      if (mergedOnGitHub()) return interruptedByMerge();
       if (error instanceof NotYetHandled) throw error;
       if (error instanceof BranchMoved) {
         // Someone pushed to the Ticket's branch: never overwrite their work. Not the
@@ -824,6 +1002,7 @@ export class Engine {
       const findings = review?.findings ?? (end.kind === 'crashed' ? end.message : `Review ended ${end.kind}`);
       store.endReview(reviewId, clock.now(), review?.verdict ?? 'unclear', findings);
       this.emit(id);
+      if (store.getTicket(id)!.state === 'merged') return;
       if (end.kind === 'quota-hit') continue;
       if (!review || review.verdict === 'unclear') {
         broken++;
@@ -845,9 +1024,8 @@ export class Engine {
             this.setState(id, 'ready');
             this.schedule();
           }
-        } else if (mostCautious(ticket.door, run.door, review.door) === 'two-way') {
-          await github.mergePullRequest(repo.owner, repo.name, prNumber, 'squash', head);
-          await this.merged(ticket);
+        } else if (mostCautious(run.door, review.door) === 'two-way') {
+          await this.decideMerge(id, prNumber);
         } else {
           this.awaitMerge(ticket, 'Awaiting merge');
         }

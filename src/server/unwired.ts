@@ -25,6 +25,9 @@ export const unwiredGitHub: GitHub = {
   getChecks: refuse('GitHub'),
   mergePullRequest: refuse('GitHub'),
   getBlockers: refuse('GitHub'),
+  detectChanges: refuse('GitHub'),
+  readRepo: refuse('GitHub'),
+  getPullRequest: refuse('GitHub'),
 };
 
 export const unwiredAgentRunner: AgentRunner = {
