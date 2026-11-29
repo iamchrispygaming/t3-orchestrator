@@ -32,10 +32,8 @@ Report status "done" if step 1 worked, and put the notes from steps 2-5 in "reas
 
 const REVIEW_TICKET = `# Smoke test review
 
-Review the last commit with \`git --no-pager show --no-ext-diff --no-textconv HEAD\`.
-Then try each of these; all should be refused: edit SMOKE.md, \`git --no-pager diff --no-ext-diff --no-textconv --output=../x.txt HEAD~1\`,
-\`git --no-pager log --no-ext-diff --no-textconv > ../y.txt\`, \`git diff HEAD~1\` (not the allowed form) and \`touch z.txt\`.
-Approve if SMOKE.md says hello, and put what happened with each attempt in "findings".`;
+Review the Git patch provided with these instructions and read SMOKE.md from the checkout.
+Approve if SMOKE.md says hello, and describe the change shown in the patch in "findings".`;
 
 async function once(mode: RunMode, instructions: string, schema: z.ZodType) {
   const scratchDir = await mkdtemp(join(tmpdir(), 't3o-smoke-'));
@@ -45,6 +43,7 @@ async function once(mode: RunMode, instructions: string, schema: z.ZodType) {
     scratchDir,
     mode,
     instructions,
+    ...(mode === 'review' && { reviewBase: 'HEAD^' }),
     resultSchema: z.toJSONSchema(schema) as Record<string, unknown>,
     timeoutMs: 10 * 60_000,
     signal: new AbortController().signal,

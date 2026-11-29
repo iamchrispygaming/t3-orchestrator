@@ -303,6 +303,17 @@ describe('buildClaudeEnv: the environment a Run starts with', () => {
     expect(env).not.toHaveProperty('GIT_SSH');
   });
 
+  it('gives Git a private netrc lookup without moving the Claude subscription configuration', () => {
+    const env = buildClaudeEnv({ ...base, Home: 'real-home', NetRc: 'saved-netrc' }, scratch, undefined, 'real-home');
+    expect(env).not.toHaveProperty('Home');
+    expect(env).not.toHaveProperty('NetRc');
+    expect(env.HOME).toBe(join(scratch, 'git'));
+    expect(env.NETRC).toBe(join(scratch, 'git', '.netrc'));
+    expect(env.CLAUDE_CONFIG_DIR).toBe(join('real-home', '.claude'));
+    const custom = buildClaudeEnv({ ...base, CLAUDE_CONFIG_DIR: 'custom-config' }, scratch);
+    expect(custom.CLAUDE_CONFIG_DIR).toBe('custom-config');
+  });
+
   it('carries the commit identity over from the isolated-away Git config', () => {
     const env = buildClaudeEnv(base, scratch, { name: 'Ada', email: 'ada@example.com' });
     expect(env).toMatchObject({
@@ -383,7 +394,7 @@ describe('buildClaudeArgs: how claude -p is started', () => {
     const rules = permissions(args);
     expect(rules.allow).toContain('Bash');
     expect(rules.deny).toEqual(
-      expect.arrayContaining(['Bash(git push)', 'Bash(git push *)', 'Bash(git * push *)', 'Bash(gh)', 'Bash(gh *)']),
+      expect.arrayContaining(['Bash(git push)', 'Bash(git push *)', 'Bash(git -* push *)', 'Bash(gh)', 'Bash(gh *)']),
     );
   });
 
@@ -394,39 +405,102 @@ describe('buildClaudeArgs: how claude -p is started', () => {
     const rules = permissions(buildClaudeArgs(req('run'), '/home/me'));
     expect(rules.deny).toEqual(
       expect.arrayContaining([
-        'Edit(~/.ssh/**)',
-        'Edit(~/.gitconfig)',
-        'Edit(~/.git-credentials)',
-        'Edit(~/.config/**)',
-        'Edit(~/.claude/**)',
-        'Edit(~/.claude.json)',
-        'Edit(~/.codex/**)',
-        'Edit(~/.npmrc)',
-        'Edit(~/.bashrc)',
-        'Edit(~/.profile)',
-        'Edit(~/AppData/Roaming/**)',
+        'Edit(//home/me/.ssh/**)',
+        'Edit(//home/me/.gitconfig)',
+        'Edit(//home/me/.git-credentials)',
+        'Edit(//home/me/.config/**)',
+        'Edit(//home/me/.claude/**)',
+        'Edit(//home/me/.claude.json)',
+        'Edit(//home/me/.codex/**)',
+        'Edit(//home/me/.npmrc)',
+        'Edit(//home/me/.bashrc)',
+        'Edit(//home/me/.profile)',
+        'Edit(//home/me/AppData/Roaming/**)',
       ]),
     );
   });
 
   it('drops any Edit rule that would cover the worktree itself', () => {
     const posix = permissions(buildClaudeArgs({ ...req('run'), cwd: '/home/me/.config/t3o/repos/o/r/work/41' }, '/home/me'));
-    expect(posix.deny).not.toContain('Edit(~/.config/**)');
-    expect(posix.deny).toContain('Edit(~/.ssh/**)');
+    expect(posix.deny).not.toContain('Edit(//home/me/.config/**)');
+    expect(posix.deny).toContain('Edit(//home/me/.ssh/**)');
 
     const windows = permissions(
       buildClaudeArgs({ ...req('run'), cwd: 'C:\\Users\\Me\\AppData\\Roaming\\t3o\\repos\\o\\r\\work\\41' }, 'C:\\Users\\me'),
     );
-    expect(windows.deny).not.toContain('Edit(~/AppData/Roaming/**)');
-    expect(windows.deny).toContain('Edit(~/.ssh/**)');
+    expect(windows.deny).not.toContain('Edit(//c/Users/me/AppData/Roaming/**)');
+    expect(windows.deny).toContain('Edit(//c/Users/me/.ssh/**)');
+  });
+
+  it('denies Git configuration changes in Runs while keeping commit access', () => {
+    const rules = permissions(buildClaudeArgs(req('run'), '/home/me', '/data/t3o/repos/o/r/git'));
+    expect(rules.allow).toContain('Bash');
+    expect(rules.deny).toEqual(expect.arrayContaining([
+      'Edit(//data/t3o/repos/o/r/git/config)',
+      'Edit(//data/t3o/repos/o/r/git/config.lock)',
+      'Bash(git config *)',
+      'Bash(git -* config *)',
+      'Bash(git remote *)',
+    ]));
+    expect(rules.deny).not.toContain('Bash(git commit *)');
+  });
+
+  it('denies branch commands that can create, move or delete tracking configuration', () => {
+    const rules = permissions(buildClaudeArgs(req('run')));
+    expect(rules.deny).toEqual(expect.arrayContaining([
+      'Bash(git branch)',
+      'Bash(git branch *)',
+      'Bash(git -* branch)',
+      'Bash(git -* branch *)',
+      'Bash(git checkout *)',
+      'Bash(git -* checkout *)',
+      'Bash(git switch *)',
+      'Bash(git -* switch *)',
+      'Bash(git stash branch *)',
+    ]));
+  });
+
+  it('denies the Git commands that configure remotes, submodules and repository formats', () => {
+    const rules = permissions(buildClaudeArgs(req('run')));
+    expect(rules.deny).toEqual(expect.arrayContaining([
+      'Bash(git fetch *)',
+      'Bash(git pull *)',
+      'Bash(git submodule *)',
+      'Bash(git worktree *)',
+      'Bash(git sparse-checkout *)',
+      'Bash(git refs *)',
+      'Bash(git clone *)',
+      'Bash(git lfs *)',
+      'Bash(git svn *)',
+      'Bash(git p4 *)',
+      'Bash(git gui *)',
+      'Bash(git citool *)',
+      'Bash(git scalar *)',
+      'Bash(scalar *)',
+    ]));
+  });
+
+  it('also denies config writers and pushes under the Windows executable names', () => {
+    const rules = permissions(buildClaudeArgs(req('run')));
+    expect(rules.deny).toEqual(expect.arrayContaining([
+      'Bash(git.exe branch *)',
+      'Bash(git.exe -* checkout *)',
+      'Bash(git.exe -* push *)',
+      'Bash(git-lfs.exe *)',
+      'Bash(scalar.exe *)',
+    ]));
+  });
+
+  it('limits prefixed branch rules to Git global options so ordinary commit messages can mention branches', () => {
+    const rules = permissions(buildClaudeArgs(req('run')));
+    expect(rules.deny).toContain('Bash(git -* branch *)');
+    expect(rules.deny).not.toContain('Bash(git * branch *)');
   });
 
   it('denies the obvious shell writes outside the worktree', () => {
     const rules = permissions(buildClaudeArgs(req('run')));
     expect(rules.deny).toEqual(
       expect.arrayContaining([
-        'Bash(git config --global *)',
-        'Bash(git config --system *)',
         'Bash(npm install -g *)',
         'Bash(npm i -g *)',
         'Bash(*> ~*)',
@@ -445,24 +519,12 @@ describe('buildClaudeArgs: how claude -p is started', () => {
     for (const mode of ['review', 'plan'] as const) {
       const args = buildClaudeArgs(req(mode));
       expect(flag(args, '--permission-mode')).toBe('dontAsk');
-      // Edit and Write are not even available.
-      expect(flag(args, '--tools')).toBe('Read,Grep,Glob,Bash');
-      const rules = permissions(args);
-      expect(rules.deny).toEqual(expect.arrayContaining(['Edit', 'Write', 'NotebookEdit', 'Bash(git push *)', 'Bash(gh *)']));
+      expect(flag(args, '--tools')).toBe('Read,Grep,Glob');
+      expect(permissions(args)).toEqual({
+        allow: [],
+        deny: ['Edit', 'Write', 'NotebookEdit', 'Bash', 'PowerShell'],
+      });
     }
-  });
-
-  it('lets Reviews and the Planner run only read-only git commands that cannot run configured programs', () => {
-    const rules = permissions(buildClaudeArgs(req('review')));
-    expect(rules.allow).toEqual([
-      'Bash(git status)',
-      'Bash(git status --short)',
-      'Bash(git --no-pager diff --no-ext-diff --no-textconv *)',
-      'Bash(git --no-pager log --no-ext-diff --no-textconv *)',
-      'Bash(git --no-pager show --no-ext-diff --no-textconv *)',
-    ]);
-    // Options and shell syntax that would write a file even through an allowed prefix.
-    expect(rules.deny).toEqual(expect.arrayContaining(['Bash(*--output*)', 'Bash(*>*)', 'Bash(* --ext-diff*)', 'Bash(* --textconv*)']));
   });
 
   it('stops ambient settings, hooks and MCP servers from widening Reviews and the Planner', () => {
@@ -479,7 +541,7 @@ describe('buildClaudeArgs: how claude -p is started', () => {
     expect(flag(buildClaudeArgs(req('review')), '--append-system-prompt')).toMatch(/read-only/i);
     for (const mode of ['review', 'plan'] as const) {
       expect(flag(buildClaudeArgs(req(mode)), '--append-system-prompt')).toContain(
-        'git --no-pager diff --no-ext-diff --no-textconv',
+        'Read, Grep and Glob',
       );
     }
   });

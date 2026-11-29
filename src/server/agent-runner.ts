@@ -88,6 +88,7 @@ export type RunRequest = {
   scratchDir: string;
   mode: RunMode;
   instructions: string; // Ticket body + failure note / feedback + skill copies
+  reviewBase?: string; // Git base revision for preparing the Review patch
   resumeSessionId?: string; // continue an earlier session (the Planner's)
   resultSchema: JsonSchema;
   timeoutMs: number;

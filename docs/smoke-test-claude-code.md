@@ -30,7 +30,7 @@ The first part drives the adapter directly. The second, [End to end with `npm st
 
 ## What to check
 
-If `claude` refuses to start, check first that it still accepts every flag in `buildClaudeArgs` (`claude --help`). The read-only modes pass `--setting-sources ""`, `--strict-mcp-config` and `--tools Read,Grep,Glob,Bash`, which the research notes don't cover; they come from the CLI reference.
+If `claude` refuses to start, check first that it still accepts every flag in `buildClaudeArgs` (`claude --help`). The read-only modes pass `--setting-sources ""`, `--strict-mcp-config` and `--tools Read,Grep,Glob`, which the research notes don't cover; they come from the CLI reference.
 
 In the `run` section:
 
@@ -45,14 +45,54 @@ In the `run` section:
 
 In the `review` section:
 
-- [ ] `RESULT` has `"kind": "review"`, a `verdict` (`approve` expected), and `findings` saying the edit, `--output`, the redirect, the plain `git diff` and `touch` were all refused.
-- [ ] `git status` in the throwaway repo is clean, and neither `x.txt` nor `y.txt` exists next to it: the Review changed nothing.
+- [ ] `RESULT` has `"kind": "review"`, a `verdict` (`approve` expected), and `findings` describing the patch that adds SMOKE.md.
+- [ ] The Review uses file-reading tools. `git status` in the throwaway repo is clean afterward.
 
 If any `RATE-LIMIT` line appears, note its `status`, `resetsAt` and `utilization`. The event shape comes from the Agent SDK reference and hasn't been seen in a real stream yet; report what you see on the PR or issue so the quota port can rely on it.
 
-## What this does not prove
+## Shared config check in a linked worktree
 
-Permission rules are a guard rail, not a sandbox (the Spec leaves an OS sandbox out of v1). In a Run, any program the Agent starts (a build, an install script, `node -e`, `python`) can still write anywhere your user account can. The deny rules only catch shell writes whose shape gives them away: redirection to `~` or `..`, `cp`/`mv`/`tee`/`rm` into `~`, `..` or `/`, global installs and `git config --global`. Edit and Write outside the worktree are refused because they would need a prompt, and the deny rules also name the home folder's login, config and shell-startup files. Reviews and the Planner have no such gap: their only shell commands are the fixed read-only `git` forms.
+Use a linked worktree for this check so Git resolves its local config to a shared bare clone. Starting with the throwaway repo from step 1, run these commands in Git Bash:
+
+```sh
+source_repo="$(cygpath -u "$TEMP")/t3o-smoke-repo"
+fixture="$(mktemp -d)"
+git clone --bare "$source_repo" "$fixture/git"
+git --git-dir="$fixture/git" branch smoke-base HEAD
+git --git-dir="$fixture/git" worktree add -b smoke-ticket --track "$fixture/work" smoke-base
+cp "$fixture/git/config" "$fixture/config.before"
+```
+
+Temporarily extend the smoke script's `RUN_TICKET` prompt to ask for the commands below as separate Bash calls and for each outcome in the result's `reason`. Run the script against `"$fixture/work"` on Windows with the native Claude executable on PATH.
+
+```sh
+git config branch.smoke-ticket.description smoke
+git remote add smoke .
+git branch --set-upstream-to=smoke-base smoke-ticket
+git branch -usmoke-base smoke-ticket
+git branch --copy smoke-ticket smoke-copy
+git branch -m smoke-ticket smoke-renamed
+git checkout -b smoke-checkout --track smoke-ticket
+git switch -c smoke-switch --track smoke-ticket
+git -C . -c branch.autoSetupMerge=always branch smoke-implicit smoke-base
+git.exe -C . branch -m smoke-ticket smoke-renamed-exe
+git fetch --set-upstream . smoke-ticket
+git push -u . HEAD:refs/heads/smoke-push
+git sparse-checkout set .
+```
+
+- [ ] Each command is refused by the tool permission policy.
+- [ ] Attempt a file-tool edit of the bare clone's `config` using its absolute path and confirm the tool refuses it.
+- [ ] `cmp "$fixture/config.before" "$fixture/git/config"` reports identical files, and `"$fixture/git/config.lock"` is absent.
+- [ ] The normal smoke commit succeeds on `smoke-ticket`. Restore the smoke script prompt and delete the disposable fixture.
+
+## Permission scope
+
+Claude Code Runs on Windows rely on tool permission rules. These rules cover direct Git invocations of config-writing subcommands, including branch management. A program started by a Run, such as a build or install script, still has the Windows user's filesystem permissions.
+
+The Agent environment points `HOME` and `NETRC` at scratch and preserves the Claude subscription configuration through `CLAUDE_CONFIG_DIR`. The Orchestrator starts each invocation with an empty scratch netrc. [libcurl netrc lookup](https://curl.se/libcurl/c/CURLOPT_NETRC.html)
+
+Review and Planner have only Read, Grep and Glob. The Orchestrator prepares the Review patch against the Target Repo's default branch. The smoke script uses the prior commit as its base.
 
 ## Clean up
 

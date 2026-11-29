@@ -1294,7 +1294,7 @@ export class Engine {
           return this.runAgent(
             'review', id, tier, folders, reviewOutcomeSchema,
             `# ${ticket.title}\n\n${ticket.body}\n\nReview PR #${prNumber} at ${head}. Compare ${base}..${head} against the Ticket and repository standards. Report your verdict, findings and door call using the result schema.`,
-            runTimeLimitMinutes, signal,
+            runTimeLimitMinutes, signal, base,
           );
         });
       } catch (error) {
@@ -1366,6 +1366,7 @@ export class Engine {
     instructions: string,
     timeLimitMinutes: number,
     workSignal: AbortSignal,
+    reviewBase?: string,
   ): Promise<AgentEnd<z.infer<S>>> {
     if (workSignal.aborted) return { kind: 'stopped' };
     const timeoutMs = timeLimitMinutes * 60_000;
@@ -1388,6 +1389,7 @@ export class Engine {
           scratchDir: folders.scratch,
           mode,
           instructions,
+          ...(reviewBase && { reviewBase }),
           resultSchema: z.toJSONSchema(schema) as Record<string, unknown>,
           timeoutMs,
           signal,
