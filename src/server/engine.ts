@@ -49,7 +49,7 @@ import {
 } from './ladder.ts';
 import type { Notifier } from './notifier.ts';
 import { Quota } from './quota.ts';
-import type { ReviewContext, Store, StoredTicket } from './store.ts';
+import type { ReviewContext, Store, StoredPlan, StoredTicket } from './store.ts';
 import { priced } from './usage.ts';
 import { BranchMoved, RepoWorkspace, type TicketFolders } from './workspace.ts';
 
@@ -99,6 +99,12 @@ type RunEnd =
 // Any one-way call wins; an unclear call counts as one-way.
 function mostCautious(...calls: Call[]): Door {
   return calls.every((c) => c === 'two-way') ? 'two-way' : 'one-way';
+}
+
+// A hidden line naming one part of one Plan, kept in its issue's body. Plan ids
+// restart in a new data folder, so the Plan's creation time is part of its name.
+function planMarker(plan: StoredPlan, part: string): string {
+  return `<!-- t3o:plan=${plan.id}@${plan.createdAt} ${part} -->`;
 }
 
 const sameTier = (a: ModelTier, b: ModelTier) =>
@@ -295,21 +301,26 @@ export class Engine {
       if (!store.getTargetRepo(repoId) || store.isTargetRepoRemoving(repoId)) {
         throw new Refused(`${repo.owner}/${repo.name} is being removed or was removed`);
       }
-      const published = store.getPlan(id)!.publishedIssues;
-      async function publish(index: number, issue: NewIssue): Promise<IssueRef> {
+      const plan = store.getPlan(id)!;
+      const published = plan.publishedIssues;
+      // A create whose answer was lost, or a crash before its number was saved, left
+      // the issue on GitHub unsaved: its hidden marker finds it instead of a second create.
+      async function publish(index: number, part: string, issue: NewIssue): Promise<IssueRef> {
         const saved = published[index];
         if (saved) return saved;
-        const created = await github.createIssue({ owner, name }, issue);
+        const marker = planMarker(plan, part);
+        const created = await github.findIssueByMarker({ owner, name }, marker)
+          ?? await github.createIssue({ owner, name }, { ...issue, body: `${issue.body}\n\n${marker}` });
         published[index] = created;
         store.savePublishedIssues(id, published);
         return created;
       }
 
-      const spec = await publish(0, draft.spec);
+      const spec = await publish(0, 'spec', draft.spec);
       const issues = new Map<string, IssueRef>();
       for (const [index, ticket] of draft.tickets.entries()) {
         const { agent, model, effort } = ticket.tier;
-        const issue = await publish(index + 1, {
+        const issue = await publish(index + 1, `ticket=${encodeURIComponent(ticket.key)}`, {
           title: ticket.title,
           body: ticket.body,
           labels: [`model:${agent}:${model}/${effort}`, `door:${ticket.door}`],
