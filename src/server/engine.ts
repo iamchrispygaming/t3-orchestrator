@@ -41,7 +41,7 @@ import { doorFromLabels, tierFromLabels } from './labels.ts';
 import { DEFAULT_ESCALATION_SETTINGS, nextTier, nextTierOf, otherAgent, reviewerTier, tierLabel } from './ladder.ts';
 import type { Notifier } from './notifier.ts';
 import { Quota } from './quota.ts';
-import type { Store, StoredTicket } from './store.ts';
+import type { ReviewContext, Store, StoredTicket } from './store.ts';
 import { priced } from './usage.ts';
 import { BranchMoved, RepoWorkspace, type TicketFolders } from './workspace.ts';
 
@@ -112,6 +112,8 @@ function publicTicket({
   publishedHead: _head,
   pausedFrom: _pausedFrom,
   quotaHold: _quotaHold,
+  fixUp: _fixUp,
+  reviewContext: _reviewContext,
   ...ticket
 }: StoredTicket): Ticket {
   return ticket;
@@ -152,7 +154,6 @@ export class Engine {
   // Agent returns, not while the Orchestrator pushes, opens the PR and waits on CI.
   private slotsInUse: Record<Agent, number> = { claude: 0, codex: 0 };
   private waitingReviews = new Set<() => void>();
-  private fixUps = new Map<number, { head: string; findings: string }>();
   private repoLocks = new Map<string, Promise<void>>();
   private labelReadSequence = 0;
   private labelObservations = new Map<number, number>();
@@ -258,7 +259,9 @@ export class Engine {
     const ticket = store.getTicket(id);
     if (!ticket) throw new NotFound(`no Ticket ${id}`);
     if (ticket.state !== 'paused') throw new Refused(`Ticket ${id} is not Paused`);
-    const quotaHold = ticket.quotaHold === 'same-tier' ? 'override-same-tier' : 'override';
+    const quotaHold = ticket.quotaHold === 'same-tier' ? 'override-same-tier'
+      : ticket.quotaHold === 'restart' ? 'override-restart'
+      : 'override';
     store.updateTicket(id, { state: ticket.pausedFrom ?? 'ready', pausedFrom: null, quotaHold });
     this.emit(id);
     this.schedule();
@@ -512,10 +515,28 @@ export class Engine {
     return this.settings();
   }
 
-  // At startup: arms the quota timers and resumes Tickets whose quota freed while the server was down.
+  // Recover before the quota wake-up dispatches the Ready queue.
   start(): void {
+    const { store, clock } = this.deps;
+    store.recoverInterruptedRuns(clock.now());
     this.quota.start();
+    for (const ticket of store.reviewingTickets()) {
+      const context = ticket.reviewContext ?? this.legacyReviewContext(ticket);
+      store.interruptOpenReviews(ticket.id, clock.now());
+      if (context) {
+        this.track(this.review(ticket, store.getTargetRepo(ticket.repoId)!, context));
+      } else {
+        this.awaitMerge(ticket, "Review couldn't run");
+      }
+    }
     this.quotaFreed();
+  }
+
+  private legacyReviewContext(ticket: StoredTicket): ReviewContext | undefined {
+    const { runId, tier } = this.deps.store.legacyReviewInfo(ticket.id);
+    const reviewer = tier ?? reviewerTier(this.settings().ladder, ticket.tier);
+    if (!reviewer || runId === undefined || ticket.prNumber === null || !ticket.publishedHead) return;
+    return { tier: reviewer, runId, prNumber: ticket.prNumber, head: ticket.publishedHead, runDoor: 'unclear' };
   }
 
   // Stops in-flight Runs and waits for them to wind down.
@@ -585,12 +606,13 @@ export class Engine {
   // Routing at run time: the Ticket's own Model Tier, unless its Agent is near its
   // quota limit; then the other Agent's next more capable tier on the Ladder. None
   // that can start (that Agent is near its limit too, or there is no tier above): Paused.
-  // A Run its quota cut short waits for that Agent and reruns at the same tier.
+  // An interrupted Run waits for its own Agent and reruns at the same tier.
   private route(ticket: StoredTicket): ModelTier | undefined {
-    if (ticket.quotaHold === 'override' || ticket.quotaHold === 'override-same-tier' || !this.quota.nearLimit(ticket.tier.agent)) {
+    if (ticket.quotaHold === 'override' || ticket.quotaHold === 'override-same-tier' ||
+        ticket.quotaHold === 'override-restart' || !this.quota.nearLimit(ticket.tier.agent)) {
       return ticket.tier;
     }
-    if (ticket.quotaHold === 'same-tier' || this.fixUps.has(ticket.id)) return undefined;
+    if (ticket.quotaHold === 'same-tier' || ticket.quotaHold === 'restart' || ticket.fixUp) return undefined;
     const other = nextTierOf(this.settings().ladder, ticket.tier, otherAgent(ticket.tier.agent));
     return other && !this.quota.nearLimit(other.agent) ? other : undefined;
   }
@@ -625,7 +647,8 @@ export class Engine {
   private async merged(ticket: StoredTicket): Promise<void> {
     const { store, github } = this.deps;
     if (store.getTicket(ticket.id)!.state === 'merged') return;
-    this.setState(ticket.id, 'merged');
+    store.updateTicket(ticket.id, { state: 'merged', fixUp: null });
+    this.emit(ticket.id);
     this.pendingMerges.delete(ticket.id);
     this.labelObservations.delete(ticket.id);
     for (const waiting of store.waitingTickets()) {
@@ -666,7 +689,7 @@ export class Engine {
     if (store.getTicket(id)!.state === 'merged') return;
     switch (end.kind) {
       case 'stopped':
-        return; // the Run record stays open; restart recovery (#34) redoes it at the same tier
+        return; // startup records the interruption and redoes the Run
       case 'not-a-failure':
         // Back in the queue at the same Model Tier: the next schedule() picks it up.
         // Not started again from here, so a lasting GitHub error can't spin.
@@ -679,16 +702,21 @@ export class Engine {
         this.schedule();
         return;
       case 'failed':
-        this.fixUps.delete(id);
         this.escalate(id, end.outcome, end.reason);
         return;
       case 'handback':
-        this.fixUps.delete(id);
-        this.deps.store.updateTicket(id, { state: 'handback', handbackReason: end.reason });
+        store.updateTicket(id, { state: 'handback', handbackReason: end.reason, fixUp: null });
         this.emit(id);
         return;
       case 'succeeded':
-        await this.review(ticket, repo, end);
+        const reviewer = reviewerTier(this.settings().ladder, ticket.tier);
+        if (!reviewer) {
+          this.awaitMerge(ticket, "Review couldn't run");
+          return;
+        }
+        await this.review(ticket, repo, {
+          tier: reviewer, runId: end.runId, prNumber: end.prNumber, head: end.head, runDoor: end.run.door,
+        });
     }
   }
 
@@ -699,11 +727,11 @@ export class Engine {
     const next = nextTier(this.settings().ladder, ticket.tier);
     if (!next) {
       const handbackReason = `Failed at ${tierLabel(ticket.tier)}, the most capable Model Tier on the Ladder (${outcome}): ${reason}`;
-      this.deps.store.updateTicket(id, { state: 'handback', handbackReason });
+      this.deps.store.updateTicket(id, { state: 'handback', handbackReason, fixUp: null });
       this.emit(id);
       return;
     }
-    this.deps.store.updateTicket(id, { state: 'ready', tier: next });
+    this.deps.store.transaction(() => this.deps.store.updateTicket(id, { state: 'ready', tier: next, fixUp: null }));
     this.emit(id);
     this.schedule(); // the next tier may be another Agent's: it queues for that Agent's slot
   }
@@ -718,27 +746,31 @@ export class Engine {
     let slotAgent = ticket.tier.agent;
     const workspace = new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name);
     const { runTimeLimitMinutes } = this.settings();
-    const fixUp = this.fixUps.get(id);
+    const { fixUp } = ticket;
 
     let folders: TicketFolders | undefined;
     let priorHead: string | undefined;
     let runId: number;
     let agentEnd: AgentEnd<RunOutcome>;
     const canStart = () => {
+      if (this.stopping.signal.aborted) return false;
       const route = this.route(store.getTicket(id)!);
       return route !== undefined && tierLabel(route) === tierLabel(ticket.tier);
     };
     try {
       try {
         const continuing = ticket.quotaHold === 'same-tier' || ticket.quotaHold === 'override-same-tier';
-        folders = continuing || fixUp
+        const restarting = ticket.quotaHold === 'restart' || ticket.quotaHold === 'override-restart';
+        const published = fixUp ? ticket.publishedHead ?? fixUp.head : undefined;
+        folders = continuing || (fixUp && !restarting)
           ? await workspace.resumeTicket(ticket.issueNumber, ticket.branch)
           : await workspace.prepareTicket(ticket.issueNumber, ticket.branch, repo.defaultBranch, {
               canStart,
               reset: store.hasRun(id),
+              base: published,
             });
-        if (continuing || fixUp) priorHead = await workspace.branchHead(ticket.branch);
-        if (fixUp && !continuing && priorHead !== (ticket.publishedHead ?? fixUp.head)) {
+        if (folders && (continuing || fixUp)) priorHead = await workspace.branchHead(ticket.branch);
+        if (folders && fixUp && !continuing && priorHead !== published) {
           return { kind: 'handback', reason: 'The local Ticket branch moved after publication. Review fix-up stopped to preserve its commits.' };
         }
       } catch (error) {
@@ -747,6 +779,7 @@ export class Engine {
       }
       // Quota may have changed while the worktree was prepared: decide again before the
       // Agent starts. The worktree stays as it is; nothing has run in it.
+      if (this.stopping.signal.aborted) return { kind: 'stopped' };
       if (!folders || !canStart()) return { kind: 'requeue' };
       if (firstRun) {
         // The tier is decided only now, so an edit made during worktree setup still counts.
@@ -770,8 +803,10 @@ export class Engine {
       const instructions = fixUp
         ? `${runInstructions(ticket, null)}\n\n## Review feedback\n\n${fixUp.findings}\n\nAddress these findings on the current branch and commit the fix.`
         : runInstructions(ticket, store.lastFailureNote(id));
-      store.updateTicket(id, { quotaHold: null }); // the override and the hold cover one start only
-      runId = store.startRun(id, ticket.tier, clock.now());
+      runId = store.transaction(() => {
+        store.updateTicket(id, { quotaHold: null }); // the override and the hold cover one start only
+        return store.startRun(id, ticket.tier, clock.now());
+      });
       this.emit(id);
       agentEnd = await this.runAgent('run', id, ticket.tier, folders, runOutcomeSchema, instructions, runTimeLimitMinutes);
     } finally {
@@ -956,31 +991,29 @@ export class Engine {
   }
 
   private awaitMerge(ticket: StoredTicket, title: string): void {
-    this.setState(ticket.id, 'awaiting-merge');
+    this.deps.store.updateTicket(ticket.id, { state: 'awaiting-merge', fixUp: null });
+    this.emit(ticket.id);
     this.deps.notifier.notify({ title, body: `${ticket.repo} #${ticket.issueNumber}: ${ticket.title}` });
   }
 
-  private async review(ticket: StoredTicket, repo: TargetRepo, success: Extract<RunEnd, { kind: 'succeeded' }>): Promise<void> {
+  private async review(ticket: StoredTicket, repo: TargetRepo, context: ReviewContext): Promise<void> {
     const { store, github, clock, log } = this.deps;
     const { id } = ticket;
-    const { head, run, runId, prNumber } = success;
+    const { head, runDoor, runId, prNumber, tier } = context;
     const workspace = new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name);
-    const { ladder, runTimeLimitMinutes } = this.settings();
-    const tier = reviewerTier(ladder, ticket.tier);
-    const afterFixUp = this.fixUps.delete(id);
+    const { runTimeLimitMinutes } = this.settings();
+    const afterFixUp = ticket.fixUp !== null;
 
-    this.setState(id, 'reviewing');
-    if (!tier) {
-      this.awaitMerge(ticket, "Review couldn't run");
-      return;
-    }
+    store.beginReview(id, context);
+    this.emit(id);
     for (let broken = 0; broken < 2;) {
       if (!(await this.acquireReviewSlot(tier.agent))) return;
       let reviewId: number | undefined;
       let end: AgentEnd<z.infer<typeof reviewOutcomeSchema>> | undefined;
       try {
+        if (store.getTicket(id)!.state !== 'reviewing') return;
         end = await workspace.withReviewCheckout(ticket.issueNumber, head, repo.defaultBranch, async (folders, base) => {
-          if (this.stopping.signal.aborted || this.quota.nearLimit(tier.agent)) return;
+          if (this.stopping.signal.aborted || this.quota.nearLimit(tier.agent) || store.getTicket(id)!.state !== 'reviewing') return;
           reviewId = store.startReview(id, tier, clock.now());
           this.emit(id);
           return this.runAgent(
@@ -995,6 +1028,7 @@ export class Engine {
         this.freeSlot(tier.agent);
       }
       if (this.stopping.signal.aborted || end?.kind === 'stopped') return;
+      if (!end && store.getTicket(id)!.state !== 'reviewing') return;
       if (!end) continue; // Quota changed while the checkout was being prepared.
       reviewId ??= store.startReview(id, tier, clock.now());
       if (end.usage) store.recordReviewUsage(reviewId, priced(tier, end.usage));
@@ -1013,25 +1047,25 @@ export class Engine {
       try {
         await github.commentOnPullRequest(repo.owner, repo.name, prNumber,
           `**Review at \`${head}\`** · ${tierLabel(tier)} · ${verdict}\n\n${findings}`);
-        if (this.stopping.signal.aborted) return;
+        if (this.stopping.signal.aborted || store.getTicket(id)!.state !== 'reviewing') return;
         if (review.verdict === 'changes-needed') {
           if (afterFixUp) {
             const reason = `Review requested changes again: ${findings}`;
             store.endRun(runId, clock.now(), 'review-rejected', reason, failureNote(ticket.tier, 'review-rejected', reason, {}));
             this.escalate(id, 'review-rejected', reason);
           } else {
-            this.fixUps.set(id, { head, findings });
-            this.setState(id, 'ready');
+            store.transaction(() => store.updateTicket(id, { fixUp: { head, findings }, state: 'ready' }));
+            this.emit(id);
             this.schedule();
           }
-        } else if (mostCautious(run.door, review.door) === 'two-way') {
+        } else if (mostCautious(runDoor, review.door) === 'two-way') {
           await this.decideMerge(id, prNumber);
         } else {
           this.awaitMerge(ticket, 'Awaiting merge');
         }
       } catch (error) {
         log('Could not publish the Review findings or merge the pull request', error);
-        this.awaitMerge(ticket, 'Awaiting merge');
+        if (store.getTicket(id)!.state === 'reviewing') this.awaitMerge(ticket, 'Awaiting merge');
       }
       return;
     }
