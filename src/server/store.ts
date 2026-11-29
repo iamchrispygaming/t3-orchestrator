@@ -584,12 +584,13 @@ export class Store {
     this.db.prepare('DELETE FROM plans WHERE id = ?').run(id);
   }
 
-  addPlanMessage(planId: number, message: PlanMessage): void {
+  addPlanMessage(planId: number, message: PlanMessage, { failed = false } = {}): void {
+    const sender = message.from === 'user' ? 'user' : failed ? 'planner-failure' : 'planner-result';
     this.db
       .prepare('INSERT INTO plan_messages (plan_id, sender, text, just_draft, round, at) VALUES (?, ?, ?, ?, ?, ?)')
       .run(
         planId,
-        message.from,
+        sender,
         message.text,
         message.from === 'user' && message.justDraft ? 1 : 0,
         message.from === 'planner' && message.round ? JSON.stringify(message.round) : null,
@@ -597,9 +598,16 @@ export class Store {
       );
   }
 
-  listPlanMessages(planId: number): PlanMessage[] {
+  listPlanMessages(planId: number, { sinceLastResult = false } = {}): PlanMessage[] {
     const rows = this.db.prepare('SELECT * FROM plan_messages WHERE plan_id = ? ORDER BY id').all(planId) as Row[];
-    return rows.map((r): PlanMessage =>
+    // Older databases used the same sender for a result and a failure notice.
+    const lastResult = sinceLastResult
+      ? rows.findLastIndex((r) =>
+          r.sender === 'planner-result' ||
+          (r.sender === 'planner' && (r.round != null || !String(r.text).startsWith('The Planner stopped: '))),
+        )
+      : -1;
+    return rows.slice(lastResult + 1).map((r): PlanMessage =>
       r.sender === 'user'
         ? { from: 'user', text: String(r.text), justDraft: Number(r.just_draft) === 1, at: String(r.at) }
         : {

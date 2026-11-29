@@ -1,13 +1,13 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { Plan, PlanDraft } from '../src/shared/api.ts';
 import { createApiClient, type EventStream } from '../src/web/api.ts';
-import { drafted, FakeAgentRunner, round } from './support/fake-agent-runner.ts';
+import { drafted, FakeAgentRunner, hang, round } from './support/fake-agent-runner.ts';
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
-import { createBareRemote, git } from './support/git.ts';
+import { commitFile, createBareRemote, git } from './support/git.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
 const opusHigh = { agent: 'claude', model: 'opus', effort: 'high' } as const;
@@ -539,5 +539,198 @@ describe('the Planner interview', () => {
     const asked = await settled(events, plan.id);
     await events.close();
     expect(asked.status).toBe('asking');
+  });
+
+  it('starts two Plans together on one Target Repo after the default branch moved, and both reach the Planner', async () => {
+    agent.otherwise('plan', () => round([{ question: 'Q?', recommended: 'A.' }]));
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const seed = join(root, 'seed');
+    commitFile(seed, 'NEWS.md', 'news\n', 'Move main');
+    git(seed, 'push', remote, 'main');
+    const events = await api.events();
+    const [a, b] = await Promise.all([
+      api.startPlan({ repoId: repo.id, idea: 'Greet people.' }),
+      api.startPlan({ repoId: repo.id, idea: 'Wave at people.' }),
+    ]);
+    const settledPlans = new Map<number, Plan>();
+    while (settledPlans.size < 2) {
+      const event = await events.next();
+      if (event.type === 'plan' && event.plan.status !== 'thinking') settledPlans.set(event.plan.id, event.plan);
+    }
+    await events.close();
+
+    expect([settledPlans.get(a.id)!.status, settledPlans.get(b.id)!.status]).toEqual(['asking', 'asking']);
+    expect(agent.calls).toHaveLength(2);
+    for (const call of agent.calls) expect(git(call.cwd, 'rev-parse', 'HEAD')).toBe(git(remote, 'rev-parse', 'main'));
+  });
+
+  it('keeps the original idea when "just draft it" retries a failed first turn', async () => {
+    agent
+      .script('plan', () => {
+        throw new Error('planner crashed');
+      })
+      .script('plan', () => drafted(draft));
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    const plan = await api.startPlan({ repoId: repo.id, idea: 'Greet people.' });
+    expect((await settled(events, plan.id)).status).toBe('failed');
+
+    await api.replyToPlan(plan.id, { justDraft: true });
+    const done = await settled(events, plan.id);
+    await events.close();
+
+    expect(done.status).toBe('drafted');
+    expect(agent.calls[1]!.resumeSessionId).toBeUndefined();
+    expect(agent.calls[1]!.instructions).toContain('Greet people.');
+    expect(agent.calls[1]!.instructions).toMatch(/ask no more questions/i);
+  });
+
+  it('retries a resumed session with every unanswered reply after failed turns', async () => {
+    agent
+      .script('plan', () => round([{ question: 'Plain text?', recommended: 'Yes.' }], { sessionId: 'planner-1' }))
+      .script('plan', () => {
+        throw new Error('planner crashed');
+      })
+      .script('plan', () => {
+        throw new Error('planner crashed again');
+      })
+      .script('plan', () => drafted(draft, { sessionId: 'planner-1' }));
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    const plan = await api.startPlan({ repoId: repo.id, idea: 'Greet people.' });
+    await settled(events, plan.id);
+    await api.replyToPlan(plan.id, { text: 'Use HTML.' });
+    expect((await settled(events, plan.id)).status).toBe('failed');
+    await api.replyToPlan(plan.id, { text: 'Include a heading.' });
+    expect((await settled(events, plan.id)).status).toBe('failed');
+    await api.replyToPlan(plan.id, { justDraft: true });
+    expect((await settled(events, plan.id)).status).toBe('drafted');
+    await events.close();
+
+    expect(agent.calls[2]!.instructions).toBe('Use HTML.\n\nInclude a heading.');
+    expect(agent.calls[3]!.resumeSessionId).toBe('planner-1');
+    expect(agent.calls[3]!.instructions).toMatch(/Use HTML\.\s+Include a heading\.\s+Just draft it\./);
+    expect(agent.calls[3]!.instructions).not.toContain('Greet people.');
+  });
+
+  it('accepts "just draft it" while a Planner turn is running, and it supersedes that turn', async () => {
+    let answering = false;
+    agent
+      .script('plan', () => round([{ question: 'Plain text?', recommended: 'Yes.' }], { sessionId: 'planner-1' }))
+      .script('plan', (req) => {
+        answering = true;
+        return hang(req);
+      })
+      .script('plan', () => drafted(draft, { sessionId: 'planner-1' }));
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    const plan = await api.startPlan({ repoId: repo.id, idea: 'Greet people.' });
+    await settled(events, plan.id);
+    await api.replyToPlan(plan.id, { text: 'Use HTML.' });
+    while (!answering) await new Promise((r) => setTimeout(r, 5));
+
+    expect((await api.replyToPlan(plan.id, { justDraft: true })).status).toBe('thinking');
+    const done = await settled(events, plan.id);
+    await events.close();
+
+    expect(done.status).toBe('drafted');
+    expect(done.draft).toEqual(draft);
+    expect(done.messages.filter((m) => m.from === 'planner' && m.round)).toHaveLength(1);
+    expect(agent.calls).toHaveLength(3);
+    expect(agent.calls[2]!.resumeSessionId).toBe('planner-1');
+    expect(agent.calls[2]!.instructions).toContain('Use HTML.');
+    expect(agent.calls[2]!.instructions).toMatch(/ask no more questions/i);
+  });
+
+  it('keeps distinct draft instructions and coalesces repeated commands while a superseded turn shuts down', async () => {
+    let answering = false;
+    let windingDown = false;
+    const lateResult = Promise.withResolvers<ReturnType<typeof drafted>>();
+    const shutdown = Promise.withResolvers<void>();
+    agent
+      .script('plan', () => round([{ question: 'Plain text?', recommended: 'Yes.' }], { sessionId: 'planner-1' }))
+      .script('plan', () => {
+        answering = true;
+        return lateResult.promise;
+      }, {
+        shutdown: () => {
+          windingDown = true;
+          return shutdown.promise;
+        },
+      })
+      .script('plan', () => drafted(draft, { sessionId: 'planner-1' }));
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    const plan = await api.startPlan({ repoId: repo.id, idea: 'Greet people.' });
+    try {
+      await settled(events, plan.id);
+      await api.replyToPlan(plan.id, { text: 'Use HTML.' });
+      await vi.waitFor(() => expect(answering).toBe(true));
+
+      expect((await api.replyToPlan(plan.id, { justDraft: true, text: 'Use semantic markup.' })).status).toBe('thinking');
+      lateResult.resolve(drafted(draft, { message: 'Superseded result' }));
+      await vi.waitFor(() => expect(windingDown).toBe(true));
+      expect((await api.replyToPlan(plan.id, { text: 'just draft it' })).status).toBe('thinking');
+      const withHeading = { justDraft: true, text: 'Include a heading.' } as const;
+      expect((await api.replyToPlan(plan.id, withHeading)).status).toBe('thinking');
+      expect((await api.replyToPlan(plan.id, withHeading)).status).toBe('thinking');
+      shutdown.resolve();
+      expect((await settled(events, plan.id)).status).toBe('drafted');
+    } finally {
+      lateResult.resolve(drafted(draft));
+      shutdown.resolve();
+      await events.close();
+    }
+    for (const server of servers.splice(0)) await server.close();
+
+    const after = await start().getPlan(plan.id);
+    expect(after).toMatchObject({ status: 'drafted', draft });
+    expect(after.messages.filter((m) => m.from === 'user' && m.justDraft).map((m) => m.text))
+      .toEqual(['Use semantic markup.', 'Include a heading.']);
+    expect(after.messages.map((m) => m.text)).not.toContain('Superseded result');
+    expect(agent.calls).toHaveLength(3);
+    expect(agent.calls[2]!.instructions).toContain('Use semantic markup.');
+    expect(agent.calls[2]!.instructions).toContain('Include a heading.');
+  });
+
+  it('never publishes a new round next to the previous draft when that round returns no draft', async () => {
+    agent
+      .script('plan', () => round([{ question: 'Plain text?', recommended: 'Yes.' }], { sessionId: 'planner-1', draft }))
+      .script('plan', () => round([{ question: 'Which colour?', recommended: 'Blue.' }], { sessionId: 'planner-1' }));
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    const plan = await api.startPlan({ repoId: repo.id, idea: 'Greet people.' });
+    await settled(events, plan.id);
+
+    await api.replyToPlan(plan.id, { text: 'Use HTML.' });
+    const after = await settled(events, plan.id);
+    await events.close();
+
+    expect(after.status).toBe('failed');
+    expect(after.messages.filter((m) => m.from === 'planner' && m.round)).toHaveLength(1);
+  });
+
+  it.each([
+    ['a blank recommended answer', round([{ question: 'Plain text?', recommended: '   ' }])],
+    ['an empty Model Tier reason', drafted({ ...draft, tickets: [{ ...draft.tickets[0]!, tierReason: ' ' }] })],
+    ['a blocker key not in the draft', drafted({ ...draft, tickets: [{ ...draft.tickets[0]!, blockedBy: ['T9'] }] })],
+  ])('fails a Planner turn that returns %s', async (_, outcome) => {
+    agent.script('plan', () => outcome);
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    const plan = await api.startPlan({ repoId: repo.id, idea: 'Greet people.' });
+    const after = await settled(events, plan.id);
+    await events.close();
+
+    expect(after.status).toBe('failed');
+    expect(after.draft).toBeNull();
+    expect(after.messages.filter((m) => m.from === 'planner' && m.round)).toHaveLength(0);
   });
 });
