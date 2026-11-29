@@ -6,7 +6,7 @@ import type { RunRequest, Usage } from '../src/server/agent-runner.ts';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { ModelTier, TicketState } from '../src/shared/api.ts';
 import { createApiClient, type ApiClient, type EventStream } from '../src/web/api.ts';
-import { approve, done, FakeAgentRunner, rateLimit, round, streaming } from './support/fake-agent-runner.ts';
+import { approve, delay, done, FakeAgentRunner, rateLimit, round, streaming } from './support/fake-agent-runner.ts';
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
@@ -20,6 +20,7 @@ const claudeSonnet: ModelTier = { agent: 'claude', model: 'sonnet', effort: 'med
 const codexSolHigh: ModelTier = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' };
 
 const hours = (n: number) => n * 3_600_000;
+const minutes = (n: number) => n * 60_000;
 
 describe('usage, Cost and quota', () => {
   let root: string;
@@ -232,6 +233,58 @@ describe('usage, Cost and quota', () => {
       [claudeHaiku, 'quota-hit'],
       [claudeHaiku, 'done'],
     ]);
+  });
+
+  it('backs a Run off at least 5 minutes, doubling, when its quota rejection reports a past reset', async () => {
+    const repo = await addRepo();
+    const past = () => [rateLimit('claude', 'rejected', new Date(clock.now().getTime() - minutes(1)))];
+    runEvents.set(1, [past(), past(), past()]); // the fourth Run succeeds
+    const paused = next(1, 'paused');
+    const { ticket, merged } = await register(repo.id, 1);
+    await paused;
+    expect(started).toHaveLength(1);
+
+    for (const window of [5, 10]) {
+      const runs = started.length;
+      clock.advance(minutes(window) - 1);
+      await delay(100);
+      expect((await api.getTicket(ticket.id)).state).toBe('paused');
+      expect(started).toHaveLength(runs);
+      const pausedAgain = next(1, 'paused');
+      clock.advance(1);
+      await pausedAgain;
+      expect(started).toHaveLength(runs + 1);
+    }
+    clock.advance(minutes(20));
+    await merged;
+    expect((await api.getTicket(ticket.id)).runs.map((r) => r.outcome)).toEqual(['quota-hit', 'quota-hit', 'quota-hit', 'done']);
+  });
+
+  it('holds a Review its quota rejected for at least 5 minutes, doubling, when the reset is already past', async () => {
+    const repo = await addRepo();
+    const reviewer = codexSolLow.agent;
+    const rejected = () => streaming([rateLimit(reviewer, 'rejected', new Date(clock.now().getTime() - minutes(1)))]);
+    agent.script('review', rejected).script('review', rejected); // the third Review approves
+    const reviews = () => agent.calls.filter((call) => call.mode === 'review').length;
+    const { ticket, merged } = await register(repo.id, 1);
+    // Every Review so far has ended (its rejection recorded), and there are `n` of them.
+    const ended = async (n: number) => {
+      const recorded = (await api.getTicket(ticket.id)).reviews;
+      return recorded.length === n && recorded.every((review) => review.endedAt);
+    };
+    await until(() => ended(1));
+
+    for (const window of [5, 10]) {
+      const calls = reviews();
+      clock.advance(minutes(window) - 1);
+      await delay(1_000); // longer than a Review checkout takes: a wrongly freed Review would start
+      expect(reviews()).toBe(calls);
+      clock.advance(1);
+      await until(() => ended(calls + 1));
+      expect(reviews()).toBe(calls + 1);
+    }
+    await merged;
+    expect((await api.getTicket(ticket.id)).reviews.map((r) => r.verdict)).toEqual(['unclear', 'unclear', 'approve']);
   });
 
   it('keeps measured Cost out of Plan responses even when the Planner echoes its prompt', async () => {

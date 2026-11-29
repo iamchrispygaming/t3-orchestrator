@@ -6,11 +6,21 @@ import type { RunEvent } from './agent-runner.ts';
 import type { Clock } from './clock.ts';
 import type { Store } from './store.ts';
 
-export type QuotaReading = Omit<Extract<RunEvent, { type: 'rate-limit' }>, 'type' | 'agent'> & { seenAt: string };
+// `backoff` is the rejection streak behind a rejected reading and the earliest time
+// it frees, whatever reset time the reading reports.
+export type QuotaBackoff = { streak: number; until: string };
+export type QuotaReading = Omit<Extract<RunEvent, { type: 'rate-limit' }>, 'type' | 'agent'> & {
+  seenAt: string;
+  backoff?: QuotaBackoff;
+};
 
 // A near-limit or rejected reading without a reset time holds for one rolling
 // usage window, the longest the subscriptions' short window lasts.
 export const HOLD_WITHOUT_RESET_MS = 5 * 3_600_000;
+// A rejection always holds at least this long, doubling per consecutive rejection up
+// to the cap, so a reset time already past never resumes work straight into another one.
+export const MIN_REJECTION_BACKOFF_MS = 5 * 60_000;
+export const MAX_REJECTION_BACKOFF_MS = 3_600_000;
 const MAX_TIMER_MS = 2 ** 31 - 1; // setTimeout's limit; a longer wait re-arms
 
 const AGENTS: Agent[] = ['claude', 'codex'];
@@ -38,24 +48,46 @@ export class Quota {
   }
 
   record(event: Extract<RunEvent, { type: 'rate-limit' }>): void {
-    const wasLimited = this.nearLimit(event.agent);
     const { type: _type, agent, ...reading } = event;
-    this.store.setQuotaReading(agent, { ...reading, seenAt: this.clock.now().toISOString() });
+    const backoff = reading.status === 'rejected' ? this.nextBackoff(agent) : undefined;
+    const wasLimited = this.nearLimit(agent);
+    this.store.setQuotaReading(agent, { ...reading, seenAt: this.clock.now().toISOString(), ...(backoff && { backoff }) });
     this.arm(agent);
     if (wasLimited && !this.nearLimit(agent)) this.onFreed();
   }
 
-  // Near limit until the reading's reset time (or the fallback hold) passes, or an
-  // `allowed` reading replaces it.
+  // A turn the Agent finished (a result, not a rejection) ends the rejection streak, so
+  // the next rejection backs off the minimum again. A hold already set stays: the turn
+  // may have started before the rejection that set it (parallel Runs).
+  turnSucceeded(agent: Agent): void {
+    const reading = this.store.getQuotaReading(agent);
+    if (!reading?.backoff?.streak) return;
+    this.store.setQuotaReading(agent, { ...reading, backoff: { ...reading.backoff, streak: 0 } });
+  }
+
+  // Near limit until the reading's reset time (or the fallback hold, and for a
+  // rejection its backoff) passes, or an `allowed` reading replaces it.
   nearLimit(agent: Agent): boolean {
     const freesAt = this.freesAt(agent);
     return freesAt !== undefined && this.clock.now().getTime() < freesAt;
   }
 
+  // A rejection inside the current backoff (parallel calls, an account refresh) keeps it;
+  // the first one after it ends starts the next, twice as long.
+  private nextBackoff(agent: Agent): QuotaBackoff {
+    const now = this.clock.now().getTime();
+    const current = this.store.getQuotaReading(agent)?.backoff;
+    if (current && now < Date.parse(current.until)) return current;
+    const streak = (current?.streak ?? 0) + 1;
+    const wait = Math.min(MIN_REJECTION_BACKOFF_MS * 2 ** (streak - 1), MAX_REJECTION_BACKOFF_MS);
+    return { streak, until: new Date(now + wait).toISOString() };
+  }
+
   private freesAt(agent: Agent): number | undefined {
     const reading = this.store.getQuotaReading(agent);
     if (!reading || reading.status === 'allowed') return undefined;
-    return reading.resetsAt ? Date.parse(reading.resetsAt) : Date.parse(reading.seenAt) + HOLD_WITHOUT_RESET_MS;
+    const reset = reading.resetsAt ? Date.parse(reading.resetsAt) : Date.parse(reading.seenAt) + HOLD_WITHOUT_RESET_MS;
+    return reading.backoff ? Math.max(reset, Date.parse(reading.backoff.until)) : reset;
   }
 
   private arm(agent: Agent): void {

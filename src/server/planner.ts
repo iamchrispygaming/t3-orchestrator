@@ -41,6 +41,7 @@ export type PlannerDeps = {
   github: GitHub;
   nearQuotaLimit: (agent: Agent) => boolean;
   recordQuota: (event: Extract<RunEvent, { type: 'rate-limit' }>) => void;
+  quotaTurnSucceeded: (agent: Agent) => void;
   ladder: () => EscalationSettings['ladder'];
   approveDraft: (id: number, repoId: number, draft: PlanDraft) => Promise<ApprovedPlan>;
   agentRunner: AgentRunner;
@@ -433,7 +434,11 @@ export class Planner {
           this.deps.recordQuota(event);
           if (event.agent === plan.tier.agent && event.status === 'rejected') rejected = true;
         }
-        if (event.type === 'result' && !rejected) return schema.parse(event.result);
+        if (event.type === 'result' && !rejected) {
+          const result = schema.parse(event.result);
+          this.deps.quotaTurnSucceeded(plan.tier.agent);
+          return result;
+        }
       }
     } catch (error) {
       if (!rejected) throw error;

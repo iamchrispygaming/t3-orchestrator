@@ -708,6 +708,10 @@ export class Engine {
     return this.quota.nearLimit(agent);
   }
 
+  quotaTurnSucceeded(agent: Agent): void {
+    this.quota.turnSucceeded(agent);
+  }
+
   private routingLadder(): ModelTier[] {
     return this.settings().ladder.map((tier) => modelTierSchema.parse(tier));
   }
@@ -1506,7 +1510,10 @@ export class Engine {
     if (quotaHit) return { kind: 'quota-hit', ...usage };
     if (timeLimit.signal.aborted) return { kind: 'timed-out', ...usage };
     if (crash !== undefined) return { kind: 'crashed', message: crash, ...usage };
-    if (result !== undefined) return { kind: 'result', result, ...usage };
+    if (result !== undefined) {
+      this.quota.turnSucceeded(tier.agent);
+      return { kind: 'result', result, ...usage };
+    }
     return { kind: 'crashed', message: `${mode} ended without a result` };
   }
 }
