@@ -112,6 +112,31 @@ export class RepoWorkspace {
     return Number(await git(this.gitDir, 'rev-list', '--count', `origin/${defaultBranch}..${branch}`, ...excluded));
   }
 
+  async withReviewCheckout<T>(
+    issueNumber: number,
+    head: string,
+    defaultBranch: string,
+    review: (folders: TicketFolders, base: string) => Promise<T>,
+  ): Promise<T> {
+    const worktree = join(this.root, 'review', String(issueNumber));
+    const scratch = join(this.root, 'scratch', `review-${issueNumber}`);
+    try {
+      const base = await serially(this.gitDir, async () => {
+        if (existsSync(worktree)) await git(this.gitDir, 'worktree', 'remove', '--force', worktree);
+        await git(this.gitDir, 'worktree', 'prune');
+        await git(this.gitDir, 'worktree', 'add', '--detach', worktree, head);
+        return git(this.gitDir, 'merge-base', head, `origin/${defaultBranch}`);
+      });
+      await mkdir(scratch, { recursive: true });
+      return await review({ worktree, scratch }, base);
+    } finally {
+      await serially(this.gitDir, async () => {
+        if (existsSync(worktree)) await git(this.gitDir, 'worktree', 'remove', '--force', worktree);
+        await rm(scratch, { recursive: true, force: true });
+      });
+    }
+  }
+
   // A fresh detached checkout of the latest default branch for a Planner session to read.
   // Queued with the Tickets' git work: Plans start in parallel on one bare clone too.
   preparePlannerCheckout(planId: number, defaultBranch: string): Promise<TicketFolders> {

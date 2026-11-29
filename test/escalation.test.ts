@@ -321,7 +321,7 @@ describe('Escalation', () => {
     agent.script('run', succeeds());
     agent.script('review', () => approve());
 
-    const { seen } = await follow(haiku, merged, (api) => api.updateSettings({ ladder: [haiku, opus] }));
+    const { seen } = await follow(haiku, merged, (api) => api.updateSettings({ ladder: [haiku, opus, solLow] }));
 
     expect(seen.filter((t) => t.state === 'running').map((t) => t.tier)).toEqual([haiku, opus]);
   });

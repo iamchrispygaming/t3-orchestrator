@@ -4,11 +4,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { ModelTier, TicketState } from '../src/shared/api.ts';
 import { createApiClient } from '../src/web/api.ts';
-import { approve, done, FakeAgentRunner } from './support/fake-agent-runner.ts';
+import { approve, done, FakeAgentRunner, hang } from './support/fake-agent-runner.ts';
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
-import { commitFile, createBareRemote } from './support/git.ts';
+import { commitFile, createBareRemote, git } from './support/git.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
 const tier: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
@@ -45,7 +45,88 @@ describe('a hand-made Two-way Ticket on the fake Agent', () => {
     return createApiClient((path, init) => Promise.resolve(server.app.request(path, init)));
   }
 
-  async function runToMerged({ issueNumber = 7, dataDirOverride = dataDir } = {}) {
+  async function register() {
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    await events.next();
+    const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 7, tier, door: 'two-way' });
+    async function until(state: TicketState) {
+      for (;;) {
+        const event = await events.next();
+        if (event.type === 'ticket' && event.ticket.id === ticket.id && event.ticket.state === state) return;
+      }
+    }
+    return { api, ticket, events, until };
+  }
+
+  function originalRun() {
+    agent.script('run', (req) => {
+      commitFile(req.cwd, 'hello.txt', 'hello\n', 'Original');
+      return done();
+    });
+  }
+
+  it.each([false, true])('uses the existing branch for a fix-up and escalates only on a second rejection (%s)', async (rejectAgain) => {
+    originalRun();
+    agent.script('review', () => approve({ verdict: 'changes-needed', findings: 'Add punctuation.' }));
+    agent.script('run', (req) => {
+      expect(req.tier).toEqual(tier);
+      expect(req.instructions).toContain('Add punctuation.');
+      expect(git(req.cwd, 'branch', '--show-current')).toBe('t3o/7-add-a-greeting-file');
+      expect(git(req.cwd, 'show', 'HEAD:hello.txt')).toBe('hello');
+      commitFile(req.cwd, 'hello.txt', 'hello!\n', 'Fix-up');
+      return done();
+    });
+    agent.script('review', (req) => {
+      expect(git(req.cwd, 'branch', '--show-current')).toBe('');
+      expect(git(req.cwd, 'show', 'HEAD:hello.txt')).toBe('hello!');
+      return rejectAgain ? approve({ verdict: 'changes-needed', findings: 'Still missing a greeting test.' }) : approve();
+    });
+    if (rejectAgain) {
+      agent.script('run', (req) => {
+        expect(req.tier).toEqual({ agent: 'codex', model: 'gpt-6.2-sol', effort: 'low' });
+        expect(req.instructions).toContain('Still missing a greeting test.');
+        expect(existsSync(join(req.cwd, 'hello.txt'))).toBe(false);
+        commitFile(req.cwd, 'hello.txt', 'hello!\n', 'Escalated implementation');
+        return done();
+      });
+      agent.script('review', () => approve());
+    }
+    const { api, ticket, events, until } = await register();
+    try {
+      await until('merged');
+      const detail = await api.getTicket(ticket.id);
+      expect(detail.runs.map((run) => run.outcome)).toEqual(rejectAgain ? ['done', 'review-rejected', 'done'] : ['done', 'done']);
+      expect(github.pulls('acme', 'widgets')).toHaveLength(1);
+      expect(github.pulls('acme', 'widgets')[0]?.comments).toHaveLength(rejectAgain ? 3 : 2);
+      expect(agent.calls[1]?.cwd).not.toBe(agent.calls[0]?.cwd);
+    } finally {
+      await events.close();
+    }
+  });
+
+  it('retries a timed-out Review once and stops for merge when the verdict is unclear', async () => {
+    originalRun();
+    agent.script('review', (req) => {
+      clock.advance(req.timeoutMs);
+      return hang(req);
+    });
+    agent.script('review', () => approve({ verdict: 'unclear', findings: 'No verdict.' }));
+    const { api, ticket, events, until } = await register();
+    try {
+      await until('awaiting-merge');
+      const detail = await api.getTicket(ticket.id);
+      expect(detail.runs.map((run) => run.outcome)).toEqual(['done']);
+      expect(detail.reviews.map((review) => review.verdict)).toEqual(['unclear', 'unclear']);
+      expect(notifier.sent).toEqual([expect.objectContaining({ title: "Review couldn't run" })]);
+      expect(github.pulls('acme', 'widgets')[0]?.merged).toBe(false);
+    } finally {
+      await events.close();
+    }
+  });
+
+  async function runToMerged({ issueNumber = 7, dataDirOverride = dataDir, author = tier } = {}) {
     const seenByAgent: { branches: string[]; pulls: number }[] = [];
     agent.script('run', (req) => {
       commitFile(req.cwd, 'hello.txt', 'hello\n', 'Add hello.txt');
@@ -63,7 +144,7 @@ describe('a hand-made Two-way Ticket on the fake Agent', () => {
     const events = await api.events();
     expect((await events.next()).type).toBe('snapshot');
 
-    const ticket = await api.registerTicket({ repoId: repo.id, issueNumber, tier, door: 'two-way' });
+    const ticket = await api.registerTicket({ repoId: repo.id, issueNumber, tier: author, door: 'two-way' });
     const states: TicketState[] = [];
     while (states.at(-1) !== 'merged') {
       const event = await events.next();
@@ -95,6 +176,19 @@ describe('a hand-made Two-way Ticket on the fake Agent', () => {
     // The Agent only commits: when its Run ended, nothing was pushed and no PR existed.
     expect(seenByAgent).toEqual([{ branches: ['main'], pulls: 0 }]);
     expect(agent.calls.map((c) => c.mode)).toEqual(['run', 'review']);
+    expect(pulls[0]).toMatchObject({ comments: [expect.stringContaining('Looks good.')] });
+  });
+
+  it.each([
+    [tier, { agent: 'codex', model: 'gpt-6.2-sol', effort: 'low' }],
+    [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'low' }, { agent: 'claude', model: 'sonnet', effort: 'medium' }],
+    [{ agent: 'claude', model: 'sonnet', effort: 'medium' }, { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }],
+    [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }, { agent: 'claude', model: 'opus', effort: 'high' }],
+    [{ agent: 'claude', model: 'opus', effort: 'high' }, { agent: 'codex', model: 'gpt-6.2-astra', effort: 'high' }],
+    [{ agent: 'codex', model: 'gpt-6.2-astra', effort: 'high' }, { agent: 'claude', model: 'opus', effort: 'high' }],
+  ] satisfies [ModelTier, ModelTier][])('reviews %j at %j', async (author, reviewer) => {
+    const { api, ticket } = await runToMerged({ author });
+    expect((await api.getTicket(ticket.id)).reviews[0]?.tier).toEqual(reviewer);
   });
 
   it('notifies nothing when a Two-way Ticket merges itself', async () => {
@@ -122,7 +216,7 @@ describe('a hand-made Two-way Ticket on the fake Agent', () => {
       { tier, startedAt: '2026-01-01T09:00:00.000Z', endedAt: '2026-01-01T09:05:00.000Z', outcome: 'done', reason: null },
     ]);
     expect(detail.reviews).toEqual([
-      { tier, startedAt: '2026-01-01T09:05:00.000Z', endedAt: '2026-01-01T09:07:00.000Z', verdict: 'approve', findings: 'Looks good.' },
+      { tier: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'low' }, startedAt: '2026-01-01T09:05:00.000Z', endedAt: '2026-01-01T09:07:00.000Z', verdict: 'approve', findings: 'Looks good.' },
     ]);
   });
 

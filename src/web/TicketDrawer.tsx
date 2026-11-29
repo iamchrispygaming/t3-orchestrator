@@ -18,6 +18,7 @@ const RUN_OUTCOMES: Record<NonNullable<TicketDetail['runs'][number]['outcome']>,
   'timed-out': 'ran out of time',
   'no-commits': 'made no commits',
   'ci-failed': 'CI failed',
+  'review-rejected': 'changes still needed after fix-up',
   'quota-hit': 'hit its quota (no tier used)',
   interrupted: 'cut short (no tier used)',
 };
@@ -94,6 +95,9 @@ export function TicketDrawer({ ticket, onClose }: { ticket: Ticket; onClose: () 
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-4 px-5.5 py-4.5">
+        {ticket.state === 'awaiting-merge' && detail?.reviews.at(-1)?.verdict === 'unclear' && (
+          <p className="text-sm text-amber-300">Review couldn't run</p>
+        )}
         <section>
           <h3 className="mb-1.5 text-xs font-semibold tracking-wider text-dim uppercase">Runs</h3>
           {detail?.runs.length ? (

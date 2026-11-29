@@ -32,3 +32,8 @@ export function nextTier(ladder: ModelTier[], tier: ModelTier): ModelTier | unde
   const at = ladder.findIndex((t) => tierLabel(t) === tierLabel(tier));
   return at < 0 ? undefined : ladder[at + 1];
 }
+
+export function reviewerTier(ladder: ModelTier[], author: ModelTier): ModelTier | undefined {
+  const agent = otherAgent(author.agent);
+  return nextTierOf(ladder, author, agent) ?? ladder.findLast((tier) => tier.agent === agent);
+}
