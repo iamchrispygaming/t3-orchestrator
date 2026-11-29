@@ -1,11 +1,13 @@
 import type { Clock } from '../../src/server/clock.ts';
 
 type Timer = { at: number; fire: () => unknown };
+type Waiter = { within: number; resolve: () => void };
 
 // Time moves only when a test calls advance(), which fires every timer it passes.
 export class FakeClock implements Clock {
   private current: number;
   private timers = new Set<Timer>();
+  private waiters = new Set<Waiter>();
 
   constructor(start = '2026-01-01T09:00:00.000Z') {
     this.current = Date.parse(start);
@@ -18,7 +20,24 @@ export class FakeClock implements Clock {
   setTimer(ms: number, fire: () => unknown): () => void {
     const timer = { at: this.current + ms, fire };
     this.timers.add(timer);
+    for (const waiter of this.waiters) {
+      if (timer.at > this.current + waiter.within) continue;
+      this.waiters.delete(waiter);
+      waiter.resolve();
+    }
     return () => this.timers.delete(timer);
+  }
+
+  // Whether any timer will fire within `ms` from now.
+  timerDueWithin(ms: number): boolean {
+    return [...this.timers].some((t) => t.at <= this.current + ms);
+  }
+
+  // Resolves once a timer is set that fires within `ms` from now: the server has
+  // reached the point where it waits on the clock. No wall-clock wait.
+  untilTimerDueWithin(ms: number): Promise<void> {
+    if (this.timerDueWithin(ms)) return Promise.resolve();
+    return new Promise((resolve) => this.waiters.add({ within: ms, resolve }));
   }
 
   // Fires synchronously; the promise settles once whatever the fired timers returned

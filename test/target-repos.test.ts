@@ -10,6 +10,7 @@ import { FakeGhAuth } from './support/fake-gh-auth.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote, git } from './support/git.ts';
+import { untilIdle } from './support/idle.ts';
 import { writeSchemaV1Database } from './support/old-data-folder.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
@@ -362,7 +363,7 @@ describe('Target Repos', () => {
       await api.removeTargetRepo(repo.id);
       release();
       await turnEnded;
-      await new Promise((resolve) => setTimeout(resolve, 50)); // let the turn wind down
+      await untilIdle(); // let the turn wind down
 
       expect(existsSync(repoDir())).toBe(false);
     });

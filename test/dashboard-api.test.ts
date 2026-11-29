@@ -2,7 +2,7 @@
 // story behind a Ticket, and the built web UI itself.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { ModelTier, ServerEvent, TicketDetail } from '../src/shared/api.ts';
 import { createApiClient, type EventStream } from '../src/web/api.ts';
@@ -11,6 +11,7 @@ import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote } from './support/git.ts';
+import { untilTrue } from './support/idle.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
 const tier: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
@@ -269,16 +270,17 @@ describe('the dashboard API', () => {
 
   it('says in the Run history why a Run failed', async () => {
     agent.script('run', () => done({ status: 'failed', reason: 'The 10k-row test times out.' }));
+    agent.otherwise('run', hang); // the escalated Run stays going, so the history holds one Run
     const { api } = start();
     const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
 
     const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 7, tier, door: 'two-way' });
 
-    await vi.waitFor(async () => {
-      expect((await api.getTicket(ticket.id)).runs).toEqual([
-        expect.objectContaining({ tier, outcome: 'failed', reason: 'The 10k-row test times out.' }),
-      ]);
-    });
+    await untilTrue(async () => (await api.getTicket(ticket.id)).runs[0]?.outcome != null, 'the first Run ended');
+    expect((await api.getTicket(ticket.id)).runs).toEqual([
+      expect.objectContaining({ tier, outcome: 'failed', reason: 'The 10k-row test times out.' }),
+      expect.objectContaining({ outcome: null, reason: null }), // the escalated Run, still going
+    ]);
   });
 
   it('leaves the reason empty for a Run that succeeded, and shows each Review with its findings', async () => {

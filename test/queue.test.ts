@@ -10,6 +10,7 @@ import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub, type BlockerSpec } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote } from './support/git.ts';
+import { untilTrue } from './support/idle.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
 const claude: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
@@ -146,14 +147,9 @@ describe('blockers, queue order and per-Agent parallel slots', () => {
     await reached(issue, 'merged');
   }
 
-  // Polls with a deadline, so a scheduling regression fails here instead of hanging.
-  async function until(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (!condition()) {
-      if (Date.now() > deadline) throw new Error(`condition not met within ${timeoutMs} ms`);
-      await new Promise((r) => setTimeout(r, 5));
-    }
-  }
+  // Fails once the server is idle without the condition, so a scheduling regression
+  // fails here instead of hanging, and slow git under load only takes longer.
+  const until = (condition: () => boolean) => untilTrue(condition);
 
   function addIssues(repo: string, specs: { number: number; blockedBy?: BlockerSpec[] }[]) {
     for (const { number, blockedBy } of specs) {

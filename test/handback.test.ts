@@ -10,6 +10,7 @@ import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote, git } from './support/git.ts';
+import { untilTrue } from './support/idle.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
 const tier = { agent: 'claude', model: 'haiku', effort: 'medium' } as const;
@@ -100,12 +101,12 @@ it('checks CI again after a pending result and completes when it turns green', a
   const ticket = await register();
   await checking;
   github.releaseChecks();
-  // Wait for the pending response and the poll timer to be consumed on the fake clock.
-  await expect.poll(async () => {
-    clock.advance(5_000);
-    github.setChecks('acme', 'widgets', 'success');
-    return (await api.getTicket(ticket.id)).state;
-  }).toBe('merged');
+  // The pending answer is in once the Run sets its 5 s CI re-check timer on the fake
+  // clock (no other timer is that close).
+  await clock.untilTimerDueWithin(5_000);
+  github.setChecks('acme', 'widgets', 'success');
+  clock.advance(5_000);
+  expect((await until(ticket.id, (t) => t.state === 'merged' || t.state === 'handback')).state).toBe('merged');
 });
 
 it.each([false, true])('hands back when the PR head changes before merge (Review fix-up: %s)', async (fixUp) => {
@@ -221,9 +222,10 @@ it.each(['stop', 'close'] as const)('hands back a Review fix-up after %s and ret
   expect(agent.calls[2]).toMatchObject({ tier, instructions: expect.stringContaining('Fix the greeting.') });
 
   await api.retryTicket(ticket.id, otherTier);
-  await expect.poll(() => api.getTicket(ticket.id).then((t) => t.runs[2]?.outcome), { timeout: 10_000 }).toBe('done');
+  await untilTrue(() => agent.calls.length > 3, 'the retried Run started');
   expect(agent.calls[3]?.instructions).not.toContain('Fix the greeting.');
   await until(ticket.id, (t) => t.state === 'merged');
+  expect((await api.getTicket(ticket.id)).runs[2]?.outcome).toBe('done');
 });
 
 it.each(['closed', 'merged'] as const)('polls a Ticket awaiting merge when its PR is %s on GitHub', async (state) => {
@@ -265,7 +267,7 @@ it('applies a PR closure observed across the transition to Awaiting merge', asyn
     finishReview.resolve();
     poll.release();
   }
-  await expect.poll(() => api.getTicket(ticket.id).then((t) => t.state)).toBe('handback');
+  await untilTrue(async () => (await api.getTicket(ticket.id)).state === 'handback', 'the Ticket was handed back');
 });
 
 it('checks the published head when a door label enables auto-merge from Awaiting merge', async () => {
@@ -282,13 +284,9 @@ it('checks the published head when a door label enables auto-merge from Awaiting
   github.setLabels('acme', 'widgets', 7, ['door:two-way']);
   clock.advance(GITHUB_POLL_INTERVAL_MS);
 
-  await expect.poll(async () => {
-    const { state, handbackReason } = await api.getTicket(ticket.id);
-    return { state, handbackReason };
-  }).toEqual({
-    state: 'handback',
-    handbackReason: 'The pull request changed on GitHub after the Run published its commits.',
-  });
+  await untilTrue(async () => (await api.getTicket(ticket.id)).state === 'handback', 'the Ticket was handed back');
+  expect((await api.getTicket(ticket.id)).handbackReason)
+    .toBe('The pull request changed on GitHub after the Run published its commits.');
   expect(github.pulls('acme', 'widgets')).toMatchObject([{ merged: false }]);
 });
 

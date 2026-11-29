@@ -11,15 +11,15 @@ import { approve, done, FakeAgentRunner } from './support/fake-agent-runner.ts';
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { commitFile, createBareRemote } from './support/git.ts';
+import { untilIdle } from './support/idle.ts';
 
 const haiku: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
 const sonnet: ModelTier = { agent: 'claude', model: 'sonnet', effort: 'medium' };
 const solLow: ModelTier = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'low' };
 
-// Lets the in-process server finish whatever a fired timer started (fakes answer at once).
-const settle = async () => {
-  for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
-};
+// Lets the in-process server finish whatever a fired timer started: fakes answer at
+// once, and real git work is awaited however long it takes under load.
+const settle = untilIdle;
 
 type Deferred = { promise: Promise<void>; release: () => void; oneWay?: boolean };
 const deferred = (): Deferred => {
