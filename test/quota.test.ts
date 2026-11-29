@@ -42,7 +42,8 @@ describe('usage, Cost and quota', () => {
   let runUsage: Map<number, Usage>;
   let reviewUsage: Map<number, Usage>;
   // The account quota refresh's reading (every minute), when a test turns it on.
-  let accountQuota: (() => Extract<RunEvent, { type: 'rate-limit' }> | undefined) | undefined;
+  type AccountReading = Extract<RunEvent, { type: 'rate-limit' }> | undefined;
+  let accountQuota: (() => AccountReading | Promise<AccountReading>) | undefined;
 
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), 't3o-test-'));
@@ -91,7 +92,7 @@ describe('usage, Cost and quota', () => {
       clock,
       notifier: new FakeNotifier(),
       log: () => {},
-      ...(accountQuota && { readAgentQuota: () => Promise.resolve(accountQuota!()) }),
+      ...(accountQuota && { readAgentQuota: async () => accountQuota!() }),
     });
     api = createApiClient((path, init) => Promise.resolve(server.app.request(path, init)));
     events = await api.events();
@@ -319,6 +320,59 @@ describe('usage, Cost and quota', () => {
     }
     await merged;
     expect((await api.getTicket(ticket.id)).runs.map((r) => r.outcome)).toEqual(['quota-hit', 'quota-hit', 'done']);
+  });
+
+  // A Codex Ticket whose Run is rejected (reset already past) at minute 0, so its backoff
+  // ends at minute 5; the account refresh says `allowed` each minute. The refresh that
+  // starts at minute 4 finishes `late` after the deadline, before the due wake timer runs,
+  // with `reading`. Returns once that refresh has been recorded.
+  async function refreshLandsAfterDeadline(reading: AccountReading, late: number) {
+    runEvents.set(1, [[rateLimit('codex', 'rejected', new Date(clock.now().getTime() - minutes(1)))]]);
+    let finishRefresh: (() => void) | undefined;
+    const allowed: AccountReading = { type: 'rate-limit', agent: 'codex', status: 'allowed', utilization: 0.1 };
+    await stop();
+    accountQuota = () => {
+      if (clock.now().getTime() < Date.parse('2026-01-01T09:04:00.000Z')) return allowed;
+      return new Promise<AccountReading>((resolve) => (finishRefresh = () => resolve(reading)));
+    };
+    await start();
+    const repo = await addRepo();
+    const paused = next(1, 'paused');
+    const { ticket, merged } = await register(repo.id, 1, codexSolLow);
+    await paused;
+    clock.advance(minutes(4)); // refreshes at minutes 1 to 3 finish; the one at minute 4 hangs
+    await until(async () => finishRefresh !== undefined);
+    clock.lag(minutes(1) + late); // the backoff's wake timer is now due but has not run
+    accountQuota = () => allowed;
+    finishRefresh!();
+    await delay(20);
+    return { ticket, merged };
+  }
+
+  it('resumes a Paused Ticket when an account refresh lands at its deadline before the wake timer runs', async () => {
+    const { ticket, merged } = await refreshLandsAfterDeadline({ type: 'rate-limit', agent: 'codex', status: 'allowed', utilization: 0.1 }, 0);
+    await until(async () => started.length === 2);
+    clock.advance(0);
+    await merged;
+    expect((await api.getTicket(ticket.id)).runs.map((r) => r.outcome)).toEqual(['quota-hit', 'done']);
+  });
+
+  it.each([
+    ['allowed', 0, 'allowed'],
+    ['allowed', 30_000, 'allowed'],
+    ['a stale rejected', 0, 'rejected'],
+    ['a stale rejected', 30_000, 'rejected'],
+  ] as const)('never leaves work Paused more than one refresh past its hold (%s refresh, %i ms late)', async (_name, late, status) => {
+    const stale = status === 'rejected' ? { resetsAt: '2026-01-01T08:00:00.000Z', utilization: 1 } : { utilization: 0.1 };
+    const { merged } = await refreshLandsAfterDeadline({ type: 'rate-limit', agent: 'codex', status, ...stale }, late);
+    // Fire whatever is due, then at most one refresh interval more.
+    for (let s = 0; s <= 60 && started.length < 2; s += 5) {
+      clock.advance(s === 0 ? 0 : 5_000);
+      await delay(20);
+    }
+    await until(async () => started.length === 2);
+    expect(clock.now().getTime() - Date.parse('2026-01-01T09:05:00.000Z')).toBeLessThanOrEqual(late + 60_000);
+    await merged;
   });
 
   it('holds a Review its quota rejected for at least 5 minutes, doubling, when the reset is already past', async () => {
