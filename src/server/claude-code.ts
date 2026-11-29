@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
+import type { Agent } from '../shared/api.ts';
 import type { AgentRunner, JsonSchema, RunEvent, RunMode, RunRequest, RunResult, Usage } from './agent-runner.ts';
 
 export type ClaudeCodeRunnerOptions = {
@@ -27,6 +28,7 @@ async function gitIdentity(cwd: string, env: Record<string, string | undefined>)
 const STDERR_TAIL = 4_000;
 
 export class ClaudeCodeRunner implements AgentRunner {
+  readonly agents: readonly Agent[] = ['claude'];
   private readonly command: string;
   private readonly baseEnv: Record<string, string | undefined>;
 

@@ -38,7 +38,15 @@ import type { Clock } from './clock.ts';
 import { deleteRunLogs } from './data-folder.ts';
 import type { FailedJob, GitHub, IssueRef, NewIssue, RepoSnapshot } from './github.ts';
 import { doorFromLabels, tierFromLabels } from './labels.ts';
-import { DEFAULT_ESCALATION_SETTINGS, nextTier, nextTierOf, otherAgent, reviewerTier, tierLabel } from './ladder.ts';
+import {
+  connectedTier,
+  DEFAULT_ESCALATION_SETTINGS,
+  nextTier,
+  nextTierOf,
+  otherAgent,
+  reviewerTier,
+  tierLabel,
+} from './ladder.ts';
 import type { Notifier } from './notifier.ts';
 import { Quota } from './quota.ts';
 import type { ReviewContext, Store, StoredTicket } from './store.ts';
@@ -532,9 +540,13 @@ export class Engine {
     this.quotaFreed();
   }
 
+  private reviewerFor(author: ModelTier): ModelTier | undefined {
+    return reviewerTier(this.settings().ladder, author, this.deps.agentRunner.agents);
+  }
+
   private legacyReviewContext(ticket: StoredTicket): ReviewContext | undefined {
     const { runId, tier } = this.deps.store.legacyReviewInfo(ticket.id);
-    const reviewer = tier ?? reviewerTier(this.settings().ladder, ticket.tier);
+    const reviewer = tier ?? this.reviewerFor(ticket.tier);
     if (!reviewer || runId === undefined || ticket.prNumber === null || !ticket.publishedHead) return;
     return { tier: reviewer, runId, prNumber: ticket.prNumber, head: ticket.publishedHead, runDoor: 'unclear' };
   }
@@ -607,13 +619,19 @@ export class Engine {
   // quota limit; then the other Agent's next more capable tier on the Ladder. None
   // that can start (that Agent is near its limit too, or there is no tier above): Paused.
   // An interrupted Run waits for its own Agent and reruns at the same tier.
+  // A tier of an Agent that isn't connected moves up to a connected Agent's tier first.
   private route(ticket: StoredTicket): ModelTier | undefined {
+    const { ladder } = this.settings();
+    const agents = this.deps.agentRunner.agents;
+    const own = connectedTier(ladder, ticket.tier, agents);
+    if (!own) return undefined;
     if (ticket.quotaHold === 'override' || ticket.quotaHold === 'override-same-tier' ||
-        ticket.quotaHold === 'override-restart' || !this.quota.nearLimit(ticket.tier.agent)) {
-      return ticket.tier;
+        ticket.quotaHold === 'override-restart' || !this.quota.nearLimit(own.agent)) {
+      return own;
     }
     if (ticket.quotaHold === 'same-tier' || ticket.quotaHold === 'restart' || ticket.fixUp) return undefined;
-    const other = nextTierOf(this.settings().ladder, ticket.tier, otherAgent(ticket.tier.agent));
+    const otherConnected = agents.find((agent) => agent === otherAgent(own.agent));
+    const other = otherConnected && nextTierOf(ladder, own, otherConnected);
     return other && !this.quota.nearLimit(other.agent) ? other : undefined;
   }
 
@@ -709,7 +727,7 @@ export class Engine {
         this.emit(id);
         return;
       case 'succeeded':
-        const reviewer = reviewerTier(this.settings().ladder, ticket.tier);
+        const reviewer = this.reviewerFor(ticket.tier);
         if (!reviewer) {
           this.awaitMerge(ticket, "Review couldn't run");
           return;
@@ -724,7 +742,7 @@ export class Engine {
   private escalate(id: number, outcome: RunOutcomeKind, reason: string): void {
     const ticket = this.deps.store.getTicket(id)!;
     if (ticket.state === 'merged') return;
-    const next = nextTier(this.settings().ladder, ticket.tier);
+    const next = nextTier(this.settings().ladder, ticket.tier, this.deps.agentRunner.agents);
     if (!next) {
       const handbackReason = `Failed at ${tierLabel(ticket.tier)}, the most capable Model Tier on the Ladder (${outcome}): ${reason}`;
       this.deps.store.updateTicket(id, { state: 'handback', handbackReason, fixUp: null });

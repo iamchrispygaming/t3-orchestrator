@@ -4,7 +4,7 @@ Automated tests never run `claude`, because real runs spend the user's Claude su
 
 It runs one real **Run** and one real **Review** on a throwaway repo, at a cheap Model Tier (`haiku`/`low` by default), and prints every `RunEvent`. Expect a few cents of notional Cost.
 
-The server has no entry point and no real GitHub client yet, so this drives the adapter directly. Once `npm start` exists, also run one real Ticket end to end on a throwaway Target Repo routed to a cheap Claude Model Tier and check it reaches a merged PR.
+The first part drives the adapter directly. The second, [End to end with `npm start`](#end-to-end-with-npm-start), runs one real hand-made Ticket through the whole Orchestrator.
 
 ## Before you start
 
@@ -57,3 +57,41 @@ Permission rules are a guard rail, not a sandbox (the Spec leaves an OS sandbox 
 ## Clean up
 
 Delete `%TEMP%\t3o-smoke-repo` and the `t3o-smoke-*` scratch folders the script printed.
+
+## End to end with `npm start`
+
+One real hand-made Ticket on a throwaway Target Repo, from Ready to a merged PR, with Claude Code as the only connected Agent. Expect a few cents of notional Cost for one Run and one Review.
+
+This needs the real GitHub client (#43) as well as the Claude Code adapter. Until #43 lands, `npm start` uses a GitHub stand-in that refuses every call, so adding the Target Repo fails with "GitHub isn't connected yet" and nothing past that can run.
+
+### Before you start
+
+- Everything in [Before you start](#before-you-start) above, plus `gh auth login` done (`gh auth status` shows you logged in).
+- A throwaway GitHub repo you own, e.g. `<you>/t3o-smoke`, with one commit on `main`, auto-merge allowed (Settings, General, "Allow auto-merge") and one CI check that passes, e.g. `.github/workflows/ci.yml` running `true` on `pull_request`. No branch protection asking for a human approval.
+- An issue on it to work, e.g. #1 "Add hello.txt" with the body "Add a file `hello.txt` containing `hello`. Acceptance: the file exists with that content." and the labels `model:claude:haiku/medium` and `door:two-way`.
+- Optional: set `T3O_DATA_DIR` to a fresh folder so the smoke test leaves your real data folder alone.
+
+### Steps
+
+1. From the Orchestrator clone, run `npm start`. It opens the dashboard; the header shows **Codex not connected**, and `curl http://127.0.0.1:4317/api/system` shows `claude` connected and `codex` not.
+2. Add the throwaway repo as a Target Repo and register issue #1 as a Ticket (the dashboard has no form for these yet, so use the API; `cmd` quoting shown):
+
+   ```sh
+   curl -s -X POST http://127.0.0.1:4317/api/repos -H "content-type: application/json" -d "{\"owner\":\"<you>\",\"name\":\"t3o-smoke\"}"
+   curl -s -X POST http://127.0.0.1:4317/api/tickets -H "content-type: application/json" -d "{\"repoId\":1,\"issueNumber\":1,\"tier\":{\"agent\":\"claude\",\"model\":\"haiku\",\"effort\":\"medium\"},\"door\":\"two-way\"}"
+   ```
+
+3. Watch the Ticket on the Tickets page and open its drawer.
+
+### What to check
+
+- [ ] The Ticket goes Ready, Running, Reviewing, Merged, and the drawer streams the Run's live output.
+- [ ] The Run record is at `claude:haiku/medium` and the Review record at `claude:sonnet/medium` (the next Claude tier up, since Codex isn't connected). Neither shows a Codex tier.
+- [ ] On GitHub the PR was opened as a draft, marked ready, carries a Review comment from `claude:sonnet/medium`, and merged on its own once CI was green. Its body ends `Closes #1`, and issue #1 is closed.
+- [ ] The commit on the PR is authored with your usual name and email.
+- [ ] The Run and Review records show non-zero tokens and a Cost.
+- [ ] Optional: register a second issue at `model:codex:gpt-6.2-sol/low`. It runs at `claude:sonnet/medium`, never on Codex.
+
+### Clean up
+
+Stop `npm start` with Ctrl+C, delete the throwaway repo on GitHub, and delete the `T3O_DATA_DIR` folder if you set one.

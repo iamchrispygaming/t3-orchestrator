@@ -122,4 +122,12 @@ describe('the real entry point', () => {
     const { ghCliAuth } = await import('../src/server/gh-auth.ts');
     expect(realDependencies().ghAuth).toBe(ghCliAuth);
   });
+
+  // Only built, never started: no test runs real `claude`.
+  it('runs Agents with the Claude Code adapter, with only Claude connected until Codex is wired', async () => {
+    const { ClaudeCodeRunner } = await import('../src/server/claude-code.ts');
+    const { agentRunner } = realDependencies();
+    expect(agentRunner).toBeInstanceOf(ClaudeCodeRunner);
+    expect(agentRunner.agents).toEqual(['claude']);
+  });
 });

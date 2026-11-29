@@ -6,24 +6,26 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
+import { ClaudeCodeRunner } from './claude-code.ts';
 import { systemClock } from './clock.ts';
 import { ghCliAuth, GhNotLoggedIn } from './gh-auth.ts';
 import { silentNotifier } from './notifier.ts';
 import { startServer, type StartDeps } from './server.ts';
-import { unwiredAgentRunner, unwiredGitHub } from './unwired.ts';
+import { unwiredGitHub } from './unwired.ts';
 
 export const DEFAULT_PORT = 4317;
 export const WEB_ROOT = fileURLToPath(new URL('../../dist/web', import.meta.url));
 
 export type RealDependencies = Pick<StartDeps, 'ghAuth' | 'github' | 'agentRunner' | 'clock' | 'notifier'>;
 
-// The one place the real app's dependencies are built. Stand-ins remain until
-// the real GitHub client (#43) and the Claude Code adapter (#126) are connected.
+// The one place the real app's dependencies are built. Agents run on the Claude
+// Code adapter alone until the Codex adapter (#42) is connected; the GitHub
+// stand-in remains until the real client (#43) is.
 export function realDependencies(): RealDependencies {
   return {
     ghAuth: ghCliAuth,
     github: () => unwiredGitHub,
-    agentRunner: unwiredAgentRunner,
+    agentRunner: new ClaudeCodeRunner(),
     clock: systemClock,
     notifier: silentNotifier,
   };
