@@ -79,6 +79,8 @@ export const hang = (req: RunRequest): Promise<never> =>
     req.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
   });
 
+// A real wait, for a fake Agent that is slow to wind down. It only makes the Agent
+// slower; no test waits on it with a deadline, so a loaded machine cannot fail one.
 export const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 type Script = {

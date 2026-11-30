@@ -10,6 +10,7 @@ import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote, git } from './support/git.ts';
+import { untilTrue } from './support/idle.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
 const tier: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
@@ -61,6 +62,14 @@ async function untilEvent(match: (event: ServerEvent) => boolean) {
   }
 }
 
+// Waits until the Ticket is Merged or handed back, so a wrong ending fails at once,
+// a slow one only takes longer, and one that can no longer come fails once idle.
+async function settledState(id: number) {
+  const settled = async () => ['merged', 'handback'].includes((await api.getTicket(id)).state);
+  await untilTrue(settled, `Ticket ${id} was Merged or handed back`);
+  return (await api.getTicket(id)).state;
+}
+
 it('redoes an interrupted Run at the same Model Tier from a fresh worktree', async () => {
   github.addIssue('acme', 'widgets', { number: 1, title: 'Ticket 1', body: 'Add finished.txt.' });
   let worktree = '';
@@ -83,7 +92,7 @@ it('redoes an interrupted Run at the same Model Tier from a fresh worktree', asy
   expect(existsSync(join(worktree, 'partial.txt'))).toBe(true);
 
   await start();
-  await expect.poll(async () => (await api.getTicket(ticket.id)).state, { timeout: 10_000 }).toBe('merged');
+  expect(await settledState(ticket.id)).toBe('merged');
   const detail = await api.getTicket(ticket.id);
   expect(detail.branch).toBe(ticket.branch);
   expect(detail.runs.map((run) => [run.tier, run.outcome])).toEqual([
@@ -123,7 +132,7 @@ it('waits for the interrupted Model Tier when its Agent is near quota at restart
   expect(snapshot.find((t) => t.id === ticket.id)).toMatchObject({ state: 'paused', tier });
   expect((await api.getTicket(ticket.id)).runs.map((run) => run.outcome)).toEqual(['interrupted']);
   clock.advance(hour);
-  await expect.poll(async () => (await api.getTicket(ticket.id)).state, { timeout: 10_000 }).toBe('merged');
+  expect(await settledState(ticket.id)).toBe('merged');
   expect((await api.getTicket(ticket.id)).runs.map((run) => [run.tier, run.outcome])).toEqual([
     [tier, 'interrupted'],
     [tier, 'done'],
@@ -169,7 +178,8 @@ it('dispatches persisted Ready Tickets in Plan order and within the saved slot l
 
   await start();
   const order = [interrupted, ...queued];
-  await expect.poll(() => started[0], { timeout: 5_000 }).toBe(interrupted.issueNumber);
+  await untilTrue(() => started.length > 0, 'a Run started');
+  expect(started[0]).toBe(interrupted.issueNumber);
   for (const [index, ticket] of order.entries()) {
     await untilEvent((event) => event.type === 'output' && event.ticketId === ticket.id);
     expect(started).toEqual(order.slice(0, index + 1).map((t) => t.issueNumber));
@@ -230,7 +240,7 @@ it('continues a queued Review fix-up after restart and escalates on a second rej
   await stop();
 
   await start();
-  await expect.poll(async () => (await api.getTicket(ticket.id)).state, { timeout: 10_000 }).toBe('merged');
+  expect(await settledState(ticket.id)).toBe('merged');
   const detail = await api.getTicket(ticket.id);
   expect(detail.runs.map((run) => run.outcome)).toEqual(['done', 'review-rejected', 'done']);
   expect(github.pulls('acme', 'widgets').filter((pr) => pr.head === ticket.branch)).toHaveLength(1);
@@ -264,7 +274,7 @@ it('redoes an interrupted Review fix-up from the published work at the same tier
   await stop();
 
   await start();
-  await expect.poll(async () => (await api.getTicket(ticket.id)).state, { timeout: 10_000 }).toBe('merged');
+  expect(await settledState(ticket.id)).toBe('merged');
   expect((await api.getTicket(ticket.id)).runs.map((run) => [run.tier, run.outcome])).toEqual([
     [tier, 'done'],
     [tier, 'interrupted'],
@@ -348,7 +358,7 @@ it('restarts a stopped Review on the same PR head and Model Tier', async () => {
   await stop();
 
   await start();
-  await expect.poll(async () => (await api.getTicket(ticket.id)).state, { timeout: 10_000 }).toBe('merged');
+  expect(await settledState(ticket.id)).toBe('merged');
   const after = await api.getTicket(ticket.id);
   expect(after.runs).toEqual(before.runs);
   expect(after.prNumber).toBe(before.prNumber);
@@ -390,7 +400,7 @@ it('keeps a handed-back Review fix-up handed back after restart and retries with
   expect(agent.calls).toHaveLength(3);
 
   await api.retryTicket(ticket.id, tier);
-  await expect.poll(async () => (await api.getTicket(ticket.id)).state, { timeout: 10_000 }).toBe('merged');
+  expect(await settledState(ticket.id)).toBe('merged');
   expect((await api.getTicket(ticket.id)).runs.map((run) => run.outcome)).toEqual(['done', 'stopped', 'done']);
 });
 
@@ -421,7 +431,7 @@ it('hands back a restarted Review whose PR closes, and does not review it again 
   github.closePullRequest('acme', 'widgets', prNumber!);
   clock.advance(GITHUB_POLL_INTERVAL_MS);
   await reviewStopped.promise;
-  await expect.poll(async () => (await api.getTicket(ticket.id)).state, { timeout: 10_000 }).toBe('handback');
+  expect(await settledState(ticket.id)).toBe('handback');
   const handedBack = await api.getTicket(ticket.id);
   expect(handedBack.handbackReason).toBe('The pull request was closed without merging.');
   expect(handedBack.reviews.map((review) => review.endedAt)).toEqual([expect.any(String), expect.any(String)]);

@@ -11,6 +11,7 @@ import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote } from './support/git.ts';
+import { untilTrue } from './support/idle.ts';
 
 // The default Ladder, least to most capable.
 const claudeHaiku: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
@@ -126,13 +127,8 @@ describe('usage, Cost and quota', () => {
     return { ticket, merged };
   }
 
-  async function until(condition: () => Promise<boolean>, timeoutMs = 5_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (!(await condition())) {
-      if (Date.now() > deadline) throw new Error(`condition not met within ${timeoutMs} ms`);
-      await new Promise((r) => setTimeout(r, 5));
-    }
-  }
+  // Fails once the server is idle without the condition; no wall-clock deadline.
+  const until = (condition: () => Promise<boolean>) => untilTrue(condition);
 
   const inFuture = (ms: number) => new Date(clock.now().getTime() + ms);
 

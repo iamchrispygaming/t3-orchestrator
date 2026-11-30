@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 export function git(cwd: string, ...args: string[]): string {
@@ -19,14 +20,25 @@ export function commitFile(cwd: string, file: string, content: string, message: 
   git(cwd, ...author, 'commit', '--no-gpg-sign', '-m', message);
 }
 
-// A local bare repo standing in for the GitHub remote, with one commit on `main`.
+// A local bare repo standing in for the GitHub remote, with one commit on `main`,
+// and the `seed` clone that made it. Built with git once per test file, then copied:
+// spawning git is the slowest part of a test's setup under a full parallel run.
 export function createBareRemote(root: string): string {
-  const remote = join(root, 'remote.git');
-  git(root, 'init', '--bare', '--initial-branch=main', remote);
+  template ??= buildTemplate();
+  cpSync(template, root, { recursive: true });
+  return join(root, 'remote.git');
+}
+
+let template: string | undefined;
+
+function buildTemplate(): string {
+  const root = mkdtempSync(join(tmpdir(), 't3o-remote-'));
+  process.once('exit', () => rmSync(root, { recursive: true, force: true }));
+  git(root, 'init', '--bare', '--initial-branch=main', join(root, 'remote.git'));
   const seed = join(root, 'seed');
   mkdirSync(seed);
   git(seed, 'init', '--initial-branch=main');
   commitFile(seed, 'README.md', '# Target Repo\n', 'Initial commit');
-  git(seed, 'push', remote, 'main');
-  return remote;
+  git(seed, 'push', join(root, 'remote.git'), 'main');
+  return root;
 }

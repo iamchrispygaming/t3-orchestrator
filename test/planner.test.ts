@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { RunEvent } from '../src/server/agent-runner.ts';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { Plan, PlanDraft } from '../src/shared/api.ts';
@@ -9,6 +9,7 @@ import { drafted, FakeAgentRunner, hang, rateLimit, round, streaming } from './s
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { commitFile, createBareRemote, git } from './support/git.ts';
+import { untilTrue } from './support/idle.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
 const opusHigh = { agent: 'claude', model: 'opus', effort: 'high' } as const;
@@ -262,8 +263,8 @@ describe('the Planner interview', () => {
     const plan = await api.startPlan({ repoId: repo.id, idea: 'Greet people.' });
 
     await expect(api.replyToPlan(plan.id, { text: 'Hurry up.' })).rejects.toThrow(/409/);
-    while (!finish) await new Promise((r) => setTimeout(r, 5));
-    finish();
+    await untilTrue(() => !!finish, 'the turn started');
+    finish!();
     await settled(events, plan.id);
     await events.close();
   });
@@ -338,7 +339,7 @@ describe('the Planner interview', () => {
     let api = start();
     const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
     const plan = await api.startPlan({ repoId: repo.id, idea: 'Greet people.' });
-    while (agent.calls.length === 0) await new Promise((r) => setTimeout(r, 5));
+    await untilTrue(() => agent.calls.length > 0, 'the Planner called its Agent');
     for (const server of servers.splice(0)) await server.close();
 
     agent.script('plan', () => round([{ question: 'Plain text?', recommended: 'Yes.' }]));
@@ -438,10 +439,10 @@ describe('the Planner interview', () => {
     const gadgets = await api.addTargetRepo({ owner: 'acme', name: 'gadgets' });
     const events = await api.events();
     const gone = await api.startPlan({ repoId: widgets.id, idea: 'Greet people.' });
-    while (finish.length < 1) await new Promise((r) => setTimeout(r, 5));
+    await untilTrue(() => finish.length >= 1, 'the first turn started');
     await api.discardPlan(gone.id);
     const kept = await api.startPlan({ repoId: gadgets.id, idea: 'Build a gadget.' });
-    while (finish.length < 2) await new Promise((r) => setTimeout(r, 5));
+    await untilTrue(() => finish.length >= 2, 'the second turn started');
 
     finish[0]!();
     finish[1]!();
@@ -809,7 +810,7 @@ describe('the Planner interview', () => {
     const plan = await api.startPlan({ repoId: repo.id, idea: 'Greet people.' });
     await settled(events, plan.id);
     await api.replyToPlan(plan.id, { text: 'Use HTML.' });
-    while (!answering) await new Promise((r) => setTimeout(r, 5));
+    await untilTrue(() => answering, 'the reply turn started');
 
     expect((await api.replyToPlan(plan.id, { justDraft: true })).status).toBe('thinking');
     const done = await settled(events, plan.id);
@@ -848,11 +849,11 @@ describe('the Planner interview', () => {
     try {
       await settled(events, plan.id);
       await api.replyToPlan(plan.id, { text: 'Use HTML.' });
-      await vi.waitFor(() => expect(answering).toBe(true));
+      await untilTrue(() => answering, 'the reply turn started');
 
       expect((await api.replyToPlan(plan.id, { justDraft: true, text: 'Use semantic markup.' })).status).toBe('thinking');
       lateResult.resolve(drafted(draft, { message: 'Superseded result' }));
-      await vi.waitFor(() => expect(windingDown).toBe(true));
+      await untilTrue(() => windingDown, 'the superseded turn began winding down');
       expect((await api.replyToPlan(plan.id, { text: 'just draft it' })).status).toBe('thinking');
       const withHeading = { justDraft: true, text: 'Include a heading.' } as const;
       expect((await api.replyToPlan(plan.id, withHeading)).status).toBe('thinking');

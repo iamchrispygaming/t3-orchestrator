@@ -10,6 +10,7 @@ import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote, git } from './support/git.ts';
+import { untilIdle } from './support/idle.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
 // The Spec's default Ladder, least to most capable.
@@ -182,16 +183,18 @@ describe('Escalation', () => {
     });
 
     clock.advance(30_000);
-    await expect.poll(async () => (await api.getSystem()).lastPollAt).toBe('2026-01-01T09:00:30.000Z');
-    await expect.poll(() => agent.calls.length).toBe(1);
+    await untilIdle(); // the poll has finished and the Run's setup has reached the Agent
+    expect(agent.calls.length).toBe(1);
     const before = await api.getSystem();
+    expect(before.lastPollAt).toBe('2026-01-01T09:00:30.000Z');
     expect(before.github).toBe('reachable');
     writeFileSync(join(root, 'data', 'health-fixture.txt'), '12345');
     expect((await api.getSystem()).dataFolderBytes).toBe(before.dataFolderBytes! + 5);
 
     github.failNext('detectChanges');
     clock.advance(30_000);
-    await expect.poll(async () => (await api.getSystem()).github).toBe('poll-failed');
+    await untilIdle();
+    expect((await api.getSystem()).github).toBe('poll-failed');
     expect((await api.getSystem()).lastPollAt).toBe('2026-01-01T09:01:00.000Z');
   });
 
