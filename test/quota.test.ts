@@ -435,6 +435,34 @@ describe('usage, Cost and quota', () => {
     },
   );
 
+  it("probes the Agent a Paused Ticket is waiting on, even when that isn't its stored tier's Agent", async () => {
+    const repo = await addRepo();
+    // A Planner turn reports Claude near its limit for hours and a Codex rejection (reset
+    // already past), then answers: Codex backs off until minute 5 with nobody of its own waiting.
+    agent.otherwise('plan', () => streaming(
+      [rateLimit('claude', 'near-limit', inFuture(hours(3))), rateLimit('codex', 'rejected', new Date(clock.now().getTime() - minutes(1)))],
+      round([{ question: 'Which format?', recommended: 'Plain text.' }]),
+    ));
+    const plan = await api.startPlan({ repoId: repo.id, idea: 'Add a greeting.' });
+    await until(async () => (await api.getPlan(plan.id)).status === 'asking');
+
+    // A Claude Ticket moves to Codex's next tier, which is held: Paused, waiting on Codex.
+    const paused = next(1, 'paused');
+    const { ticket } = await register(repo.id, 1, claudeHaiku);
+    await paused;
+    expect((await api.getTicket(ticket.id)).tier).toEqual(claudeHaiku);
+    expect(started).toEqual([]);
+
+    // Codex's backoff ends; the Ticket is its probe and runs there within one window.
+    await clock.advance(minutes(5));
+    for (let s = 0; s < 60 && started.length === 0; s += 5) {
+      await delay(50);
+      await clock.advance(5_000);
+    }
+    await until(async () => started.length === 1);
+    expect(started).toEqual([[1, codexSolLow]]);
+  });
+
   it('holds a Review its quota rejected for at least 5 minutes, doubling, when the reset is already past', async () => {
     const repo = await addRepo();
     const reviewer = codexSolLow.agent;

@@ -852,31 +852,43 @@ export class Engine {
   // An interrupted Run waits for its own Agent and reruns at the same tier.
   // A tier of an Agent that isn't connected moves up to a connected Agent's tier first.
   private route(ticket: StoredTicket): ModelTier | undefined {
+    return this.routeWith(ticket, (agent) => !this.quota.nearLimit(agent, `run:${ticket.id}`));
+  }
+
+  // Routing given which Agents would take the Ticket's Run now.
+  private routeWith(ticket: StoredTicket, admits: (agent: Agent) => boolean): ModelTier | undefined {
     const ladder = this.routingLadder();
     const agents = this.deps.agentRunner.agents;
     const own = connectedTier(ladder, ticket.tier, agents);
     if (!own) return undefined;
     if (ticket.quotaHold === 'override' || ticket.quotaHold === 'override-same-tier' ||
-        ticket.quotaHold === 'override-restart' || !this.quota.nearLimit(own.agent, `run:${ticket.id}`)) {
+        ticket.quotaHold === 'override-restart' || admits(own.agent)) {
       return own;
     }
     if (ticket.quotaHold === 'same-tier' || ticket.quotaHold === 'restart' || ticket.fixUp) return undefined;
     const otherConnected = agents.find((agent) => agent === otherAgent(own.agent));
     const other = otherConnected && nextTierOf(ladder, own, otherConnected);
-    return other && !this.quota.nearLimit(other.agent, `run:${ticket.id}`) ? other : undefined;
+    return other && admits(other.agent) ? other : undefined;
+  }
+
+  // The Agent a waiting Ticket would run on if `probing` (an Agent past its backoff)
+  // took it as its probe: Routing as it stands, with that Agent admitting it.
+  private waitsOn(ticket: StoredTicket, probing: Agent): boolean {
+    const admits = (agent: Agent) => agent === probing || !this.quota.nearLimit(agent, `run:${ticket.id}`);
+    return this.routeWith(ticket, admits)?.agent === probing;
   }
 
   // An Agent whose backoff has ended takes one probe: the oldest waiting Paused Plan,
   // then the oldest waiting Review, then Tickets in queue order (Paused, then Ready).
+  // A Ticket counts for the Agent its Run would use after Routing, which may not be its
+  // stored tier's (a quota move, a tier mapped to a connected Agent).
   private chooseProbes(): void {
     const { store } = this.deps;
     for (const agent of ['claude', 'codex'] as const) {
       if (!this.quota.needsProbe(agent)) continue;
-      const ownAgent = (ticket: StoredTicket) =>
-        connectedTier(this.routingLadder(), ticket.tier, this.deps.agentRunner.agents)?.agent;
       const plan = this.deps.pausedPlanFor(agent);
       const review = [...this.waitingReviews.values()].find((waiting) => waiting.agent === agent);
-      const ticket = [...store.pausedTickets(), ...store.readyQueue()].find((t) => ownAgent(t) === agent);
+      const ticket = [...store.pausedTickets(), ...store.readyQueue()].find((t) => this.waitsOn(t, agent));
       const owner: QuotaOwner | undefined = plan !== undefined ? `plan:${plan}`
         : review ? `review:${review.ticketId}`
         : ticket ? `run:${ticket.id}` : undefined;
