@@ -301,9 +301,9 @@ describe('housekeeping', () => {
 
       expect((await api.getTicket(1)).title).toBe('Add a greeting file'); // migrated and serving
       const backups = readdirSync(backupsDir()).sort();
-      expect(backups).toEqual(['t3o-0008-v8.db', 't3o-0009-v9.db', 't3o-0010-v10.db']);
+      expect(backups).toEqual(['t3o-0009-v9.db', 't3o-0010-v10.db', 't3o-0011-v11.db']);
       expect(backups.map(readBackup)).toEqual(
-        [8, 9, 10].map((version) => ({ version, title: 'Add a greeting file' })),
+        [9, 10, 11].map((version) => ({ version, title: 'Add a greeting file' })),
       );
     });
 
@@ -316,7 +316,7 @@ describe('housekeeping', () => {
       }
 
       const kept = readdirSync(backupsDir()).sort();
-      expect(kept).toEqual(['t3o-0038-v8.db', 't3o-0039-v9.db', 't3o-0040-v10.db']);
+      expect(kept).toEqual(['t3o-0042-v9.db', 't3o-0043-v10.db', 't3o-0044-v11.db']);
       expect(kept.map((file) => readBackup(file).title)).toEqual(['fourth', 'fourth', 'fourth']);
     });
 
@@ -328,11 +328,11 @@ describe('housekeeping', () => {
       writeOldDatabase('second');
       const staged = '.partial-interrupted.db';
       writeFileSync(join(backupsDir(), staged), 'incomplete copy');
-      const blocked = 't3o-0011-v1.db';
+      const blocked = 't3o-0012-v1.db';
       mkdirSync(join(backupsDir(), blocked));
 
       expect(() => start()).toThrow();
-      const published = ['t3o-0008-v8.db', 't3o-0009-v9.db', 't3o-0010-v10.db'];
+      const published = ['t3o-0009-v9.db', 't3o-0010-v10.db', 't3o-0011-v11.db'];
       expect(readdirSync(backupsDir()).sort()).toEqual([staged, ...published, blocked]);
       expect(published.map((file) => readBackup(file).title)).toEqual(['first', 'first', 'first']);
       const source = new DatabaseSync(join(dataDir, 't3o.db'), { readOnly: true });
@@ -345,7 +345,7 @@ describe('housekeeping', () => {
       rmdirSync(join(backupsDir(), blocked));
       expect((await start().getTicket(1)).title).toBe('second');
       const kept = readdirSync(backupsDir()).filter((name) => name.startsWith('t3o-')).sort();
-      expect(kept).toEqual(['t3o-0018-v8.db', 't3o-0019-v9.db', 't3o-0020-v10.db']);
+      expect(kept).toEqual(['t3o-0020-v9.db', 't3o-0021-v10.db', 't3o-0022-v11.db']);
       expect(kept.map((file) => readBackup(file).title)).toEqual(['second', 'second', 'second']);
     });
 

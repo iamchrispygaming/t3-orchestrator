@@ -24,7 +24,18 @@ export const HOLD_WITHOUT_RESET_MS = 5 * 3_600_000;
 // to the cap, so a reset time already past never resumes work straight into another one.
 export const MIN_REJECTION_BACKOFF_MS = 5 * 60_000;
 export const MAX_REJECTION_BACKOFF_MS = 3_600_000;
+// A chosen probe that hasn't started its Agent call this long after being chosen
+// (discarded, cancelled, waiting for a slot) gives way to the next candidate.
+export const PROBE_GRACE_MS = 60_000;
 const MAX_TIMER_MS = 2 ** 31 - 1; // setTimeout's limit; a longer wait re-arms
+
+// Who may make an Agent call: a Plan's turn, a Ticket's Run, or a Ticket's Review.
+export type QuotaOwner = `plan:${number}` | `run:${number}` | `review:${number}`;
+// How an Agent turn ended: with a result, with a quota rejection, or neither (a crash,
+// a time limit, a stop).
+export type TurnOutcome = 'result' | 'rejected' | 'other';
+// The one probe allowed for a backoff window (keyed by the backoff's end).
+type Probe = { window: string; owner: QuotaOwner; chosenAt: number; started: boolean };
 
 const AGENTS: Agent[] = ['claude', 'codex'];
 
@@ -33,9 +44,16 @@ function backoffStep(streak: number): number {
   return Math.min(MIN_REJECTION_BACKOFF_MS * 2 ** (Math.max(streak, 1) - 1), MAX_REJECTION_BACKOFF_MS);
 }
 
+// After a rejection's backoff ends, the Agent is probing until a turn succeeds: one
+// owner at a time may call it, and everyone else stays held until that call's outcome.
+// A result frees the Agent; a rejection starts the next backoff step; any other end
+// releases the window, so the rest go.
 export class Quota {
-  // One wake timer per Agent, set for the end of its current hold.
+  // One wake timer per Agent: the end of its hold, or the probe's next re-check.
   private timers = new Map<Agent, { at: number; cancel: () => void }>();
+  private probes = new Map<Agent, Probe>();
+  // Windows whose probe ended without a quota signal: they hold nobody anymore.
+  private released = new Map<Agent, string>();
   private store: Store;
   private clock: Clock;
   private onFreed: () => void;
@@ -82,20 +100,66 @@ export class Quota {
     this.sweep(agent);
   }
 
-  // A turn the Agent finished (a result, not a rejection) ends the rejection streak, so
-  // the next rejection backs off the minimum again. A hold already set stays: the turn
-  // may have started before the rejection that set it (parallel Runs).
-  turnSucceeded(agent: Agent): void {
+  // Just before an Agent call: marks the probe as under way, so it isn't handed on.
+  turnStarted(agent: Agent, owner: QuotaOwner): void {
+    const probe = this.currentProbe(agent);
+    if (probe?.owner === owner) probe.started = true;
+  }
+
+  // A result ends the rejection streak, so the next rejection backs off the minimum
+  // again; a hold already set stays (the turn may have started before the rejection
+  // that set it). A rejection was recorded as it streamed. Any other end of the probe
+  // releases its window. Then everyone the Agent can take now goes.
+  turnEnded(agent: Agent, owner: QuotaOwner, outcome: TurnOutcome): void {
     const reading = this.store.getQuotaReading(agent);
-    if (!reading?.backoff?.streak) return;
-    this.store.setQuotaReading(agent, { ...reading, backoff: { ...reading.backoff, streak: 0 } });
+    if (outcome === 'result' && reading?.backoff?.streak) {
+      this.store.setQuotaReading(agent, { ...reading, backoff: { ...reading.backoff, streak: 0 } });
+    }
+    const probe = this.currentProbe(agent);
+    if (outcome === 'other' && probe?.owner === owner && probe.started) this.released.set(agent, probe.window);
+    this.arm(agent);
+    this.sweep(agent);
   }
 
   // Near limit until the last rejection's backoff and the reading's reset time (or the
   // fallback hold) both pass; an `allowed` reading ends the latter, never the former.
-  nearLimit(agent: Agent): boolean {
+  // While the Agent is probing, it is near its limit for everyone but the probe's owner.
+  nearLimit(agent: Agent, owner?: QuotaOwner): boolean {
+    if (this.held(agent)) return true;
+    if (this.probeWindow(agent) === undefined) return false;
+    return !(owner && this.currentProbe(agent)?.owner === owner);
+  }
+
+  // The Agent is probing and needs an owner: none yet, or the chosen one never started.
+  needsProbe(agent: Agent): boolean {
+    if (this.held(agent) || this.probeWindow(agent) === undefined) return false;
+    const probe = this.currentProbe(agent);
+    return !probe || (!probe.started && this.clock.now().getTime() >= probe.chosenAt + PROBE_GRACE_MS);
+  }
+
+  // The engine names the oldest waiting candidate; only it may call the Agent next.
+  chooseProbe(agent: Agent, owner: QuotaOwner): void {
+    const window = this.probeWindow(agent);
+    if (window === undefined || !this.needsProbe(agent)) return;
+    this.probes.set(agent, { window, owner, chosenAt: this.clock.now().getTime(), started: false });
+    this.arm(agent);
+  }
+
+  private held(agent: Agent): boolean {
     const freesAt = this.freesAt(agent);
     return freesAt !== undefined && this.clock.now().getTime() < freesAt;
+  }
+
+  // The backoff window that has ended with no turn's result since (and wasn't released).
+  private probeWindow(agent: Agent): string | undefined {
+    const backoff = this.store.getQuotaReading(agent)?.backoff;
+    if (!backoff?.streak || this.released.get(agent) === backoff.until) return undefined;
+    return this.clock.now().getTime() >= Date.parse(backoff.until) ? backoff.until : undefined;
+  }
+
+  private currentProbe(agent: Agent): Probe | undefined {
+    const probe = this.probes.get(agent);
+    return probe && probe.window === this.probeWindow(agent) ? probe : undefined;
   }
 
   // A turn's rejection inside the current backoff (parallel calls) keeps its step but
@@ -121,17 +185,33 @@ export class Quota {
     return backoff === undefined ? reset : Math.max(reset, backoff);
   }
 
+  // When the Agent is free or needs a probe, the engine resumes what it can.
   private sweep(agent: Agent): void {
-    if (this.running && !this.nearLimit(agent)) this.onFreed();
+    if (this.running && (!this.nearLimit(agent) || this.needsProbe(agent))) this.onFreed();
   }
 
-  // Idempotent: keeps the wake timer when the hold end is unchanged and moves it when
-  // the hold end moves. A free Agent needs none; the caller's sweep resumes its work.
-  private arm(agent: Agent): void {
-    const current = this.timers.get(agent);
-    const freesAt = this.nearLimit(agent) ? this.freesAt(agent)! : undefined;
+  // When the Agent next needs a sweep: its hold's end, or while probing, the moment a
+  // chosen probe that hasn't started gives way (a grace period on when none is chosen).
+  private wakeAt(agent: Agent): number | undefined {
     const now = this.clock.now().getTime();
-    const at = freesAt === undefined ? undefined : Math.min(freesAt, now + MAX_TIMER_MS);
+    if (this.held(agent)) return this.freesAt(agent)!;
+    if (this.probeWindow(agent) === undefined) return undefined;
+    const probe = this.currentProbe(agent);
+    if (probe?.started) return undefined; // its end sweeps
+    // A chosen probe gives way at the end of its grace; with none (or a stale one and no
+    // one else waiting), check again a grace period on.
+    return probe && !this.needsProbe(agent) ? probe.chosenAt + PROBE_GRACE_MS : now + PROBE_GRACE_MS;
+  }
+
+  // Idempotent: keeps the wake timer when its time is unchanged and moves it when it
+  // moves. A free Agent needs none; the caller's sweep resumes its work. Nothing is
+  // armed before start or after stop (a turn can end while the server shuts down).
+  private arm(agent: Agent): void {
+    if (!this.running) return;
+    const current = this.timers.get(agent);
+    const wake = this.wakeAt(agent);
+    const now = this.clock.now().getTime();
+    const at = wake === undefined ? undefined : Math.min(wake, now + MAX_TIMER_MS);
     if (current && current.at === at) return;
     current?.cancel();
     this.timers.delete(agent);

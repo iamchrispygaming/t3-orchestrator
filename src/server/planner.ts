@@ -4,6 +4,7 @@
 // until the Plan is approved or discarded.
 import { existsSync } from 'node:fs';
 import { z } from 'zod';
+import type { QuotaOwner, TurnOutcome } from './quota.ts';
 import {
   modelTierSchema,
   planQuestionSchema,
@@ -39,9 +40,10 @@ export type PlanEvent = { type: 'plan'; plan: Plan } | { type: 'plan-discarded';
 export type PlannerDeps = {
   store: Store;
   github: GitHub;
-  nearQuotaLimit: (agent: Agent) => boolean;
+  nearQuotaLimit: (agent: Agent, owner?: QuotaOwner) => boolean;
   recordQuota: (event: Extract<RunEvent, { type: 'rate-limit' }>) => void;
-  quotaTurnSucceeded: (agent: Agent) => void;
+  quotaTurnStarted: (agent: Agent, owner: QuotaOwner) => void;
+  quotaTurnEnded: (agent: Agent, owner: QuotaOwner, outcome: TurnOutcome) => void;
   ladder: () => EscalationSettings['ladder'];
   approveDraft: (id: number, repoId: number, draft: PlanDraft) => Promise<ApprovedPlan>;
   agentRunner: AgentRunner;
@@ -250,7 +252,7 @@ export class Planner {
     if (this.stopping.signal.aborted) return;
     const { store } = this.deps;
     for (const plan of store.listPlans()) {
-      if (plan.status !== 'paused' || this.deps.nearQuotaLimit(plan.tier.agent) || store.isTargetRepoRemoving(plan.repoId)) continue;
+      if (plan.status !== 'paused' || this.deps.nearQuotaLimit(plan.tier.agent, `plan:${plan.id}`) || store.isTargetRepoRemoving(plan.repoId)) continue;
       store.updatePlan(plan.id, { status: 'thinking' });
       this.emit(plan.id);
       this.startTurn(plan.id);
@@ -343,10 +345,10 @@ export class Planner {
       this.emit(id);
     };
     try {
-      if (this.deps.nearQuotaLimit(plan.tier.agent)) return pause();
+      if (this.deps.nearQuotaLimit(plan.tier.agent, `plan:${id}`)) return pause();
       await this.prepareCheckout(id);
       if (cancelled()) return;
-      if (this.deps.nearQuotaLimit(plan.tier.agent)) return pause();
+      if (this.deps.nearQuotaLimit(plan.tier.agent, `plan:${id}`)) return pause();
       const result = await this.ask(id, signal);
       if (cancelled()) return; // drop a late result: nothing is saved for a cancelled turn
       if (!result) {
@@ -416,6 +418,9 @@ export class Planner {
     const instructions = `${conversation}\n\nChoose Ticket Model Tiers from the current Ladder (least to most capable). Pick the cheapest capable tier and use the notes as guidance:\n${JSON.stringify(this.deps.ladder())}\n\n${TICKET_RULES}`;
     const folders = this.workspace(repo).plannerFolders(id);
 
+    const owner: QuotaOwner = `plan:${id}`;
+    this.deps.quotaTurnStarted(plan.tier.agent, owner);
+    let outcome: TurnOutcome = 'other';
     const events = this.deps.agentRunner.start({
       tier: plan.tier,
       cwd: folders.worktree,
@@ -429,21 +434,35 @@ export class Planner {
     });
     let rejected = false;
     try {
-      for await (const event of events) {
-        if (event.type === 'rate-limit') {
-          this.deps.recordQuota(event);
-          if (event.agent === plan.tier.agent && event.status === 'rejected') rejected = true;
+      try {
+        for await (const event of events) {
+          if (event.type === 'rate-limit') {
+            this.deps.recordQuota(event);
+            if (event.agent === plan.tier.agent && event.status === 'rejected') rejected = true;
+          }
+          if (event.type === 'result' && !rejected) {
+            const result = schema.parse(event.result);
+            outcome = 'result';
+            return result;
+          }
         }
-        if (event.type === 'result' && !rejected) {
-          const result = schema.parse(event.result);
-          this.deps.quotaTurnSucceeded(plan.tier.agent);
-          return result;
-        }
+      } catch (error) {
+        if (!rejected) throw error;
       }
-    } catch (error) {
-      if (!rejected) throw error;
+      if (rejected) {
+        outcome = 'rejected';
+        return null;
+      }
+      throw new Error('the Planner ended without a result');
+    } finally {
+      this.deps.quotaTurnEnded(plan.tier.agent, owner, outcome);
     }
-    if (rejected) return null;
-    throw new Error('the Planner ended without a result');
+  }
+
+  // The oldest Paused Plan waiting for the Agent: the first to probe it after a backoff.
+  pausedPlanFor(agent: Agent): number | undefined {
+    const { store } = this.deps;
+    return store.listPlans().find((plan) =>
+      plan.status === 'paused' && plan.tier.agent === agent && !store.isTargetRepoRemoving(plan.repoId))?.id;
   }
 }

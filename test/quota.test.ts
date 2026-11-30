@@ -375,6 +375,66 @@ describe('usage, Cost and quota', () => {
     await merged;
   });
 
+  it.each(['succeeds', 'is rejected'] as const)(
+    'sends one probe when a backoff ends, and the rest wait for its outcome (the probe %s)',
+    async (outcome) => {
+      const repo = await addRepo();
+      const past = () => [rateLimit('claude', 'rejected', new Date(clock.now().getTime() - minutes(1)))];
+      // Once `gated`, every Agent call waits for the test to release it, with `outcome`.
+      let gated = false;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const calls: string[] = [];
+      let runs = 0;
+      agent.otherwise('run', async (req) => {
+        calls.push('run');
+        if (runs++ === 0) return streaming(past());
+        if (gated) await gate;
+        if (outcome === 'is rejected') return streaming(past());
+        commitFile(req.cwd, 'issue-1.txt', 'done\n', 'Work issue 1');
+        return done();
+      });
+      agent.otherwise('plan', async (req) => {
+        calls.push(req.instructions.includes('Idea A.') ? 'plan A' : 'plan B');
+        if (gated) await gate;
+        if (outcome === 'is rejected') return streaming(past(), undefined, 'usage limit');
+        return round([{ question: 'Which format?', recommended: 'Plain text.' }]);
+      });
+
+      // A Ticket's Run is rejected (reset already past): Claude backs off until minute 5,
+      // and two Plans started meanwhile wait Paused with it.
+      const paused = next(1, 'paused');
+      const { ticket } = await register(repo.id, 1);
+      await paused;
+      const planA = await api.startPlan({ repoId: repo.id, idea: 'Idea A.' });
+      const planB = await api.startPlan({ repoId: repo.id, idea: 'Idea B.' });
+      await until(async () => (await api.getPlan(planA.id)).status === 'paused' && (await api.getPlan(planB.id)).status === 'paused');
+      expect(calls).toEqual(['run']);
+
+      gated = true;
+      await clock.advance(minutes(5));
+      await until(async () => calls.length === 2, 20_000);
+      await delay(1_000); // longer than a checkout takes: a second retry would reach the Agent
+      expect(calls).toHaveLength(2);
+
+      if (outcome === 'succeeds') {
+        gated = false;
+        release();
+        await until(async () => calls.length === 4, 20_000);
+        expect(calls.slice(1).sort()).toEqual(['plan A', 'plan B', 'run']);
+        await until(async () => (await api.getTicket(ticket.id)).state === 'merged', 20_000);
+        await until(async () => (await api.getPlan(planA.id)).status === 'asking' && (await api.getPlan(planB.id)).status === 'asking');
+      } else {
+        release();
+        await until(async () => (await api.getPlan(planA.id)).status === 'paused' && (await api.getPlan(planB.id)).status === 'paused'
+          && (await api.getTicket(ticket.id)).state === 'paused', 20_000);
+        await clock.advance(minutes(10) - 1); // the next step, counted from the probe's rejection
+        await delay(1_000);
+        expect(calls).toHaveLength(2);
+      }
+    },
+  );
+
   it('holds a Review its quota rejected for at least 5 minutes, doubling, when the reset is already past', async () => {
     const repo = await addRepo();
     const reviewer = codexSolLow.agent;

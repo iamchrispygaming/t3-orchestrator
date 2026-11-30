@@ -51,7 +51,7 @@ import {
   tierLabel,
 } from './ladder.ts';
 import type { Notifier } from './notifier.ts';
-import { Quota } from './quota.ts';
+import { Quota, type QuotaOwner, type TurnOutcome } from './quota.ts';
 import { prSkill } from './pr-skill.ts';
 import type { ReviewContext, Store, StoredPlan, StoredTicket } from './store.ts';
 import { priced } from './usage.ts';
@@ -99,6 +99,8 @@ export type EngineDeps = {
   // Stops the Target Repo's Planner work and waits until it has let go of the repo's folder.
   stopPlannerWork: (repoId: number) => Promise<void>;
   resumePausedPlans: () => void;
+  // The oldest Paused Plan waiting for this Agent, if any.
+  pausedPlanFor: (agent: Agent) => number | undefined;
 };
 
 type Call = 'one-way' | 'two-way' | 'unclear';
@@ -202,7 +204,8 @@ export class Engine {
   // Agent executions in progress: a slot is held from the Run's start until the
   // Agent returns, not while the Orchestrator pushes, opens the PR and waits on CI.
   private slotsInUse: Record<Agent, number> = { claude: 0, codex: 0 };
-  private waitingReviews = new Set<() => void>();
+  // Reviews waiting for their Agent's slot or quota, in arrival order: each one's start attempt.
+  private waitingReviews = new Map<() => void, { agent: Agent; ticketId: number }>();
   private repoLocks = new Map<string, Promise<void>>();
   private labelReadSequence = 0;
   private labelObservations = new Map<number, number>();
@@ -710,12 +713,16 @@ export class Engine {
     this.quota.record(event, 'account');
   }
 
-  nearQuotaLimit(agent: Agent): boolean {
-    return this.quota.nearLimit(agent);
+  nearQuotaLimit(agent: Agent, owner?: QuotaOwner): boolean {
+    return this.quota.nearLimit(agent, owner);
   }
 
-  quotaTurnSucceeded(agent: Agent): void {
-    this.quota.turnSucceeded(agent);
+  quotaTurnStarted(agent: Agent, owner: QuotaOwner): void {
+    this.quota.turnStarted(agent, owner);
+  }
+
+  quotaTurnEnded(agent: Agent, owner: QuotaOwner, outcome: TurnOutcome): void {
+    this.quota.turnEnded(agent, owner, outcome);
   }
 
   private routingLadder(): ModelTier[] {
@@ -800,7 +807,8 @@ export class Engine {
   // Synchronous, so two calls can never hand out the same slot.
   private schedule(): void {
     if (this.stopping.signal.aborted) return;
-    for (const startReview of this.waitingReviews) startReview();
+    this.chooseProbes();
+    for (const startReview of [...this.waitingReviews.keys()]) startReview();
     const { store } = this.deps;
     const limits = store.parallelLimits();
     for (const ticket of store.readyQueue()) {
@@ -849,18 +857,37 @@ export class Engine {
     const own = connectedTier(ladder, ticket.tier, agents);
     if (!own) return undefined;
     if (ticket.quotaHold === 'override' || ticket.quotaHold === 'override-same-tier' ||
-        ticket.quotaHold === 'override-restart' || !this.quota.nearLimit(own.agent)) {
+        ticket.quotaHold === 'override-restart' || !this.quota.nearLimit(own.agent, `run:${ticket.id}`)) {
       return own;
     }
     if (ticket.quotaHold === 'same-tier' || ticket.quotaHold === 'restart' || ticket.fixUp) return undefined;
     const otherConnected = agents.find((agent) => agent === otherAgent(own.agent));
     const other = otherConnected && nextTierOf(ladder, own, otherConnected);
-    return other && !this.quota.nearLimit(other.agent) ? other : undefined;
+    return other && !this.quota.nearLimit(other.agent, `run:${ticket.id}`) ? other : undefined;
+  }
+
+  // An Agent whose backoff has ended takes one probe: the oldest waiting Paused Plan,
+  // then the oldest waiting Review, then Tickets in queue order (Paused, then Ready).
+  private chooseProbes(): void {
+    const { store } = this.deps;
+    for (const agent of ['claude', 'codex'] as const) {
+      if (!this.quota.needsProbe(agent)) continue;
+      const ownAgent = (ticket: StoredTicket) =>
+        connectedTier(this.routingLadder(), ticket.tier, this.deps.agentRunner.agents)?.agent;
+      const plan = this.deps.pausedPlanFor(agent);
+      const review = [...this.waitingReviews.values()].find((waiting) => waiting.agent === agent);
+      const ticket = [...store.pausedTickets(), ...store.readyQueue()].find((t) => ownAgent(t) === agent);
+      const owner: QuotaOwner | undefined = plan !== undefined ? `plan:${plan}`
+        : review ? `review:${review.ticketId}`
+        : ticket ? `run:${ticket.id}` : undefined;
+      if (owner) this.quota.chooseProbe(agent, owner);
+    }
   }
 
   // Quota freed: every Paused Ticket that could start now returns to its previous state.
   private quotaFreed(): void {
     if (this.stopping.signal.aborted) return;
+    this.chooseProbes();
     this.deps.resumePausedPlans();
     const { store } = this.deps;
     for (const ticket of store.pausedTickets()) {
@@ -1320,7 +1347,7 @@ export class Engine {
   }
 
   // Reviews take their Agent's next available slot ahead of queued Runs.
-  private acquireReviewSlot(agent: Agent, signal: AbortSignal): Promise<boolean> {
+  private acquireReviewSlot(agent: Agent, ticketId: number, signal: AbortSignal): Promise<boolean> {
     const { store } = this.deps;
     if (signal.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
@@ -1331,12 +1358,12 @@ export class Engine {
       };
       const stop = () => finish(false);
       const start = () => {
-        if (this.quota.nearLimit(agent)) return;
+        if (this.quota.nearLimit(agent, `review:${ticketId}`)) return;
         if (this.slotsInUse[agent] >= store.parallelLimits()[agent]) return;
         this.slotsInUse[agent]++;
         finish(true);
       };
-      this.waitingReviews.add(start);
+      this.waitingReviews.set(start, { agent, ticketId });
       signal.addEventListener('abort', stop, { once: true });
       start();
     });
@@ -1363,13 +1390,13 @@ export class Engine {
     store.beginReview(id, context);
     this.emit(id);
     for (let broken = 0; broken < 2;) {
-      if (!(await this.acquireReviewSlot(tier.agent, signal))) return;
+      if (!(await this.acquireReviewSlot(tier.agent, id, signal))) return;
       let reviewId: number | undefined;
       let end: AgentEnd<z.infer<typeof reviewOutcomeSchema>> | undefined;
       try {
         if (store.getTicket(id)!.state !== 'reviewing') return;
         end = await workspace.withReviewCheckout(ticket.issueNumber, head, repo.defaultBranch, async (folders, base) => {
-          if (signal.aborted || this.quota.nearLimit(tier.agent) || store.getTicket(id)!.state !== 'reviewing') return;
+          if (signal.aborted || this.quota.nearLimit(tier.agent, `review:${id}`) || store.getTicket(id)!.state !== 'reviewing') return;
           reviewId = store.startReview(id, tier, clock.now());
           this.emit(id);
           const instructions = [
@@ -1454,6 +1481,24 @@ export class Engine {
     { runId, reviewBase }: { runId?: number; reviewBase?: string },
   ): Promise<AgentEnd<z.infer<S>>> {
     if (workSignal.aborted) return { kind: 'stopped' };
+    const owner: QuotaOwner = mode === 'review' ? `review:${ticketId}` : `run:${ticketId}`;
+    this.quota.turnStarted(tier.agent, owner);
+    const end = await this.agentTurn(mode, ticketId, tier, folders, schema, instructions, timeLimitMinutes, workSignal, { runId, reviewBase });
+    this.quota.turnEnded(tier.agent, owner, end.kind === 'result' ? 'result' : end.kind === 'quota-hit' ? 'rejected' : 'other');
+    return end;
+  }
+
+  private async agentTurn<S extends z.ZodType>(
+    mode: RunMode,
+    ticketId: number,
+    tier: ModelTier,
+    folders: TicketFolders,
+    schema: S,
+    instructions: string,
+    timeLimitMinutes: number,
+    workSignal: AbortSignal,
+    { runId, reviewBase }: { runId?: number; reviewBase?: string },
+  ): Promise<AgentEnd<z.infer<S>>> {
     const timeoutMs = timeLimitMinutes * 60_000;
     const timeLimit = new AbortController();
     const cancelTimer = this.deps.clock.setTimer(timeoutMs, () => timeLimit.abort());
@@ -1516,10 +1561,7 @@ export class Engine {
     if (quotaHit) return { kind: 'quota-hit', ...usage };
     if (timeLimit.signal.aborted) return { kind: 'timed-out', ...usage };
     if (crash !== undefined) return { kind: 'crashed', message: crash, ...usage };
-    if (result !== undefined) {
-      this.quota.turnSucceeded(tier.agent);
-      return { kind: 'result', result, ...usage };
-    }
+    if (result !== undefined) return { kind: 'result', result, ...usage };
     return { kind: 'crashed', message: `${mode} ended without a result` };
   }
 }
