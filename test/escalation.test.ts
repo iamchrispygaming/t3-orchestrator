@@ -106,6 +106,7 @@ describe('Escalation', () => {
       ladder: [haiku, solLow, sonnet, solHigh, opus, astra],
       runTimeLimitMinutes: 60,
       ciWaitMinutes: 60,
+      logRetentionDays: 30,
     });
   });
 

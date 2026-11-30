@@ -27,6 +27,7 @@ import { systemClock, type Clock } from './clock.ts';
 import { dataFolderSize, resolveDataFolder } from './data-folder.ts';
 import { Engine, NotFound, Refused } from './engine.ts';
 import { GhNotLoggedIn, type GhAuth } from './gh-auth.ts';
+import { Housekeeping } from './housekeeping.ts';
 import type { GitHub } from './github.ts';
 import { isJson, localGuard, NotJson, type LocalApiEnv } from './local-guard.ts';
 import { silentNotifier, type Notifier } from './notifier.ts';
@@ -70,7 +71,7 @@ export async function startServer(deps: StartDeps): Promise<Server> {
 export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, { type: 'rate-limit' }>): Server {
   const dataFolder = resolveDataFolder(deps.env);
   mkdirSync(dataFolder, { recursive: true });
-  const store = new Store(join(dataFolder, 't3o.db'));
+  const store = new Store(join(dataFolder, 't3o.db'), { dataFolder });
   const clock = deps.clock ?? systemClock;
   const log = deps.log ?? ((message: string, error?: unknown) => console.error(message, error));
   const engine = new Engine({
@@ -115,6 +116,14 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
   }
   const poller = new GitHubPoller({ store, github: deps.github, engine, clock, log });
   poller.start();
+  const housekeeping = new Housekeeping({
+    store,
+    clock,
+    dataFolder,
+    cleanMergedWorkspace: (ticketId) => engine.cleanMergedWorkspace(ticketId),
+    log,
+  });
+  housekeeping.start();
   const openStreams = new Set<() => void>();
 
   const app = new Hono<LocalApiEnv>();
@@ -318,7 +327,7 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
       cancelQuotaRefresh?.();
       await quotaRefresh;
       await poller.stop();
-      await Promise.all([engine.stop(), planner.stop()]);
+      await Promise.all([housekeeping.stop(), engine.stop(), planner.stop()]);
       const closedStreams = openStreams.size;
       for (const end of openStreams) end();
       store.close();

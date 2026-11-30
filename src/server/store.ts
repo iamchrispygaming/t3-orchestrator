@@ -1,5 +1,9 @@
 // The SQLite store (`node:sqlite`): one file, forward migrations at startup.
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { assertDataPath } from './data-folder.ts';
 import type { Blocker, IssueRef } from './github.ts';
 import type { QuotaReading } from './quota.ts';
 import { costEstimates, type CostEstimate } from './usage.ts';
@@ -146,6 +150,18 @@ const migrations: string[] = [
   `ALTER TABLE tickets ADD COLUMN fix_up TEXT;`,
   `ALTER TABLE tickets ADD COLUMN review_context TEXT;`,
   `ALTER TABLE plans ADD COLUMN seed_issue_number INTEGER;`,
+  // Housekeeping. finished_at: when the Ticket was Merged or cancelled, which starts
+  // its Run logs' retention; a Ticket Merged before this migration counts from its
+  // last Run or Review. logs_deleted_at: its Run logs are gone (the records stay).
+  `ALTER TABLE tickets ADD COLUMN finished_at TEXT;
+   ALTER TABLE tickets ADD COLUMN logs_deleted_at TEXT;
+   UPDATE tickets SET finished_at = (
+       SELECT max(at) FROM (
+         SELECT ended_at AS at FROM runs WHERE runs.ticket_id = tickets.id
+         UNION ALL SELECT ended_at FROM reviews WHERE reviews.ticket_id = tickets.id
+       )
+     )
+     WHERE state = 'merged';`,
 ];
 
 // Run outcomes that are not failures: the next Run's instructions skip past them
@@ -153,6 +169,8 @@ const migrations: string[] = [
 const NOT_FAILURES: RunOutcomeKind[] = ['quota-hit', 'interrupted'];
 
 export const defaultParallelLimits: ParallelLimits = { claude: 2, codex: 2 };
+export const defaultLogRetentionDays = 30;
+export const BACKUPS_KEPT = 3;
 
 export type StoredApprovedPlan = { id: number; repoId: number; approvedAt: string };
 
@@ -216,23 +234,30 @@ export type StoredPlan = {
 export class Store {
   private db: DatabaseSync;
 
-  constructor(path: string) {
+  // An existing database is copied before each pending migration.
+  constructor(path: string, { dataFolder }: { dataFolder?: string } = {}) {
     this.db = new DatabaseSync(path);
-    this.db.exec('PRAGMA foreign_keys = ON');
-    this.migrate();
+    try {
+      this.migrate(dataFolder);
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
 
   close(): void {
     this.db.close();
   }
 
-  private migrate(): void {
+  private migrate(dataFolder: string | undefined): void {
     const { user_version: applied } = this.db.prepare('PRAGMA user_version').get() as { user_version: number };
     // SQLite's way to rebuild a table others point at: foreign keys off (it can't be
     // switched inside a transaction), then every reference checked before committing.
     this.db.exec('PRAGMA foreign_keys = OFF');
     try {
       for (let version = applied; version < migrations.length; version++) {
+        // Skip the initial schema setup of a brand-new database.
+        if (dataFolder && applied > 0) this.backUp(dataFolder, version);
         this.db.exec('BEGIN');
         try {
           this.db.exec(migrations[version]!);
@@ -247,6 +272,38 @@ export class Store {
       }
     } finally {
       this.db.exec('PRAGMA foreign_keys = ON');
+    }
+  }
+
+  // Copies the database to `<folder>/t3o-<n>-v<version>.db`, n counting up, and
+  // keeps the last BACKUPS_KEPT. VACUUM INTO writes a consistent copy of the open file.
+  private backUp(dataFolder: string, version: number): void {
+    const folder = join(dataFolder, 'backups');
+    assertDataPath(dataFolder, folder);
+    mkdirSync(folder, { recursive: true });
+    const backups = readdirSync(folder, { withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map(({ name }) => ({ name, n: Number(/^t3o-(\d+)-v\d+\.db$/.exec(name)?.[1]) }))
+      .filter((backup) => Number.isSafeInteger(backup.n))
+      .sort((a, b) => a.n - b.n);
+    const next = (backups.at(-1)?.n ?? 0) + 1;
+    const finalPath = join(folder, `t3o-${String(next).padStart(4, '0')}-v${version}.db`);
+    // An interrupted VACUUM leaves a staging file outside the rotation set.
+    const staged = join(folder, `.partial-${randomUUID()}.db`);
+    assertDataPath(dataFolder, staged);
+    try {
+      this.db.prepare('VACUUM INTO ?').run(staged);
+      assertDataPath(dataFolder, finalPath);
+      renameSync(staged, finalPath);
+    } catch (error) {
+      assertDataPath(dataFolder, staged);
+      rmSync(staged, { force: true });
+      throw error;
+    }
+    for (const { name } of backups.slice(0, -(BACKUPS_KEPT - 1))) {
+      const path = join(folder, name);
+      assertDataPath(dataFolder, path);
+      rmSync(path, { force: true });
     }
   }
 
@@ -479,6 +536,51 @@ export class Store {
          WHERE state = 'running'`,
       ).run();
     });
+  }
+
+  // Merged (or, later, cancelled): the Ticket's work is over, from `at`.
+  finishTicket(id: number, state: Extract<TicketState, 'merged'>, at: Date): void {
+    this.db.prepare(
+      `UPDATE tickets SET state = ?, finished_at = ?, review_context = NULL, handback_reason = NULL, fix_up = NULL
+       WHERE id = ?`,
+    ).run(state, at.toISOString(), id);
+  }
+
+  // Finished Tickets whose finish is at or before `cutoff` and whose Run logs are still kept.
+  ticketLogsFinishedBefore(cutoff: Date): { ticketId: number; runIds: number[] }[] {
+    const tickets = this.db
+      .prepare("SELECT id FROM tickets WHERE state = 'merged' AND finished_at <= ? AND logs_deleted_at IS NULL ORDER BY id")
+      .all(cutoff.toISOString()) as Row[];
+    const runs = this.db.prepare('SELECT id FROM runs WHERE ticket_id = ? ORDER BY id');
+    return tickets.map((t) => ({
+      ticketId: Number(t.id),
+      runIds: (runs.all(Number(t.id)) as Row[]).map((r) => Number(r.id)),
+    }));
+  }
+
+  markTicketLogsDeleted(ticketId: number, at: Date): void {
+    this.db.prepare('UPDATE tickets SET logs_deleted_at = ? WHERE id = ?').run(at.toISOString(), ticketId);
+  }
+
+  // Finished Tickets on Target Repos neither removed nor being removed: a removed
+  // repo's folder may already belong to a newer registration of the same repo.
+  mergedTicketIdsOnLiveRepos(): number[] {
+    const rows = this.db
+      .prepare(
+        `SELECT t.id FROM tickets t JOIN target_repos r ON r.id = t.repo_id
+         WHERE t.state = 'merged' AND r.removing_since IS NULL AND r.removed_at IS NULL ORDER BY t.id`,
+      )
+      .all() as Row[];
+    return rows.map((r) => Number(r.id));
+  }
+
+  logRetentionDays(): number {
+    return (this.getSetting('logRetentionDays') as number | undefined) ?? defaultLogRetentionDays;
+  }
+
+  setLogRetentionDays(days: number): number {
+    this.setSetting('logRetentionDays', days);
+    return this.logRetentionDays();
   }
 
   startRun(ticketId: number, tier: ModelTier, startedAt: Date): number {
