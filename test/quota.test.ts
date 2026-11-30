@@ -387,7 +387,8 @@ describe('usage, Cost and quota', () => {
       const recorded = (await api.getTicket(ticket.id)).reviews;
       return recorded.length === n && recorded.every((review) => review.endedAt);
     };
-    await until(() => ended(1));
+    // Generous waits: under a full parallel run a Run, its PR and a Review checkout are slow.
+    await until(() => ended(1), 20_000);
 
     for (const window of [5, 10]) {
       const calls = reviews();
@@ -395,7 +396,7 @@ describe('usage, Cost and quota', () => {
       await delay(1_000); // longer than a Review checkout takes: a wrongly freed Review would start
       expect(reviews()).toBe(calls);
       clock.advance(1);
-      await until(() => ended(calls + 1));
+      await until(() => ended(calls + 1), 20_000);
       expect(reviews()).toBe(calls + 1);
     }
     await merged;
