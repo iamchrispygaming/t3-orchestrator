@@ -429,12 +429,17 @@ describe('following GitHub by polling', () => {
     while (!(states().includes('running') && states().at(-1) === 'ready')) await settle();
     const notes = join(root, 'data', 'repos', 'acme', 'widgets', 'work', '9', 'notes.txt');
     writeFileSync(notes, 'local work\n');
+    // Held while it runs: once Merged, the Ticket's worktree is deleted on purpose.
+    const running = releaseInTeardown(deferred());
+    runScript.set('widgets#9', [{ hold: running }]);
 
     release('gadgets', 1);
 
+    while (runTiers('widgets', 9).length === 0) await settle();
+    expect(existsSync(notes)).toBe(true); // the Run started in the prepared worktree
+    running.release();
     await reached(ticket.id, (t) => t.state === 'merged');
     expect(runTiers('widgets', 9)).toEqual([solLow]);
-    expect(existsSync(notes)).toBe(true);
     release('widgets', 8);
     for (const t of busy) await reached(t.id, (s) => s.state === 'merged');
   });
@@ -679,13 +684,18 @@ describe('following GitHub by polling', () => {
     expect(runTiers('widgets', 9)).toEqual([]);
     const notes = join(root, 'data', 'repos', 'acme', 'widgets', 'work', '9', 'notes.txt');
     writeFileSync(notes, 'local work\n');
+    // Held while it runs: once Merged, the Ticket's worktree is deleted on purpose.
+    const running = releaseInTeardown(deferred());
+    runScript.set('widgets#9', [{ hold: running }]);
 
     await restart(); // every slot is free again
     await poll();
 
+    while (runTiers('widgets', 9).length === 0) await settle();
+    expect(existsSync(notes)).toBe(true); // the Run started in the prepared worktree
+    running.release();
     await reached(ticket.id, (t) => t.state === 'merged');
     expect(runTiers('widgets', 9)).toEqual([solLow]);
-    expect(existsSync(notes)).toBe(true);
   });
 
   it('costs an unchanged Target Repo only the change probe on each poll', async () => {
