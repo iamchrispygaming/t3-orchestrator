@@ -5,11 +5,11 @@ import type { RunEvent } from '../src/server/agent-runner.ts';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { Plan, PlanDraft } from '../src/shared/api.ts';
 import { createApiClient, type EventStream } from '../src/web/api.ts';
-import { delay, drafted, FakeAgentRunner, hang, rateLimit, round, streaming } from './support/fake-agent-runner.ts';
+import { drafted, FakeAgentRunner, hang, rateLimit, round, streaming } from './support/fake-agent-runner.ts';
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { commitFile, createBareRemote, git } from './support/git.ts';
-import { untilTrue } from './support/idle.ts';
+import { untilIdle, untilTrue } from './support/idle.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
 const opusHigh = { agent: 'claude', model: 'opus', effort: 'high' } as const;
@@ -139,7 +139,7 @@ describe('the Planner interview', () => {
       const oneCallPer = async (window: number) => {
         const calls = agent.calls.length;
         clock.advance(window - 1);
-        await delay(100);
+        await untilIdle();
         expect((await api.getPlan(plan.id)).status).toBe('paused');
         expect(agent.calls).toHaveLength(calls);
         clock.advance(1);
@@ -165,13 +165,7 @@ describe('the Planner interview', () => {
 
   it('holds at least the minimum again after a rejection a moment before the current backoff ends', async () => {
     const minutes = (n: number) => n * 60_000;
-    const until = async (condition: () => Promise<boolean>) => {
-      const deadline = Date.now() + 5_000;
-      while (!(await condition())) {
-        if (Date.now() > deadline) throw new Error('condition not met within 5000 ms');
-        await delay(5);
-      }
-    };
+    const until = (condition: () => Promise<boolean>) => untilTrue(condition);
     const rejected = () => streaming([rateLimit('claude', 'rejected', new Date(clock.now().getTime() - minutes(1)))], undefined, 'usage limit');
     // Plan A's turn is rejected at once; Plan B's turn is already running and is
     // rejected only when the test releases it, just before A's backoff ends.
@@ -197,16 +191,16 @@ describe('the Planner interview', () => {
 
       // B's rejection holds the Agent 5 more minutes from the moment it came.
       clock.advance(1);
-      await delay(100);
+      await untilIdle();
       clock.advance(minutes(5) - 2);
-      await delay(100);
+      await untilIdle();
       expect(agent.calls).toHaveLength(2);
       expect((await api.getPlan(planA.id)).status).toBe('paused');
       clock.advance(1);
       // One call when the hold ends; its rejection holds the other Plan again before it calls.
       await until(async () => agent.calls.length === 3);
       await until(async () => (await api.getPlan(planA.id)).status === 'paused' && (await api.getPlan(planB.id)).status === 'paused');
-      await delay(100);
+      await untilIdle();
       expect(agent.calls).toHaveLength(3);
     } finally {
       await events.close();

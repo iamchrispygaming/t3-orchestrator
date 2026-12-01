@@ -6,12 +6,12 @@ import type { RunEvent, RunRequest, Usage } from '../src/server/agent-runner.ts'
 import { createServer, type Server } from '../src/server/server.ts';
 import type { ModelTier, TicketState } from '../src/shared/api.ts';
 import { createApiClient, type ApiClient, type EventStream } from '../src/web/api.ts';
-import { approve, delay, done, FakeAgentRunner, rateLimit, round, streaming } from './support/fake-agent-runner.ts';
+import { approve, done, FakeAgentRunner, rateLimit, round, streaming } from './support/fake-agent-runner.ts';
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote } from './support/git.ts';
-import { untilTrue } from './support/idle.ts';
+import { untilIdle, untilTrue } from './support/idle.ts';
 
 // The default Ladder, least to most capable.
 const claudeHaiku: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
@@ -252,7 +252,7 @@ describe('usage, Cost and quota', () => {
     for (const window of [5, 10]) {
       const runs = started.length;
       clock.advance(minutes(window) - 1);
-      await delay(100);
+      await untilIdle();
       expect((await api.getTicket(ticket.id)).state).toBe('paused');
       expect(started).toHaveLength(runs);
       const pausedAgain = next(1, 'paused');
@@ -278,7 +278,7 @@ describe('usage, Cost and quota', () => {
 
     for (let minute = 1; minute < 5; minute++) {
       clock.advance(minutes(1)); // a refresh lands each minute
-      await delay(100);
+      await untilIdle();
       expect((await api.getTicket(ticket.id)).state).toBe('paused');
       expect(started).toHaveLength(1);
     }
@@ -307,9 +307,9 @@ describe('usage, Cost and quota', () => {
       const runs = started.length;
       for (let minute = 1; minute < window; minute++) {
         clock.advance(minutes(1)); // a stale refresh lands each minute
-        await delay(20);
+        await untilIdle();
       }
-      await delay(100);
+      await untilIdle();
       expect((await api.getTicket(ticket.id)).state).toBe('paused');
       expect(started).toHaveLength(runs);
       const rejected = next(1, 'paused');
@@ -345,7 +345,7 @@ describe('usage, Cost and quota', () => {
     clock.lag(minutes(1) + late); // the backoff's wake timer is now due but has not run
     accountQuota = () => allowed;
     finishRefresh!();
-    await delay(20);
+    await untilIdle();
     return { ticket, merged };
   }
 
@@ -368,7 +368,7 @@ describe('usage, Cost and quota', () => {
     // Fire whatever is due, then at most one refresh interval more.
     for (let s = 0; s <= 60 && started.length < 2; s += 5) {
       clock.advance(s === 0 ? 0 : 5_000);
-      await delay(20);
+      await untilIdle();
     }
     await until(async () => started.length === 2);
     expect(clock.now().getTime() - Date.parse('2026-01-01T09:05:00.000Z')).toBeLessThanOrEqual(late + 60_000);
@@ -413,23 +413,23 @@ describe('usage, Cost and quota', () => {
 
       gated = true;
       await clock.advance(minutes(5));
-      await until(async () => calls.length === 2, 20_000);
-      await delay(1_000); // longer than a checkout takes: a second retry would reach the Agent
+      await until(async () => calls.length === 2);
+      await untilIdle();
       expect(calls).toHaveLength(2);
 
       if (outcome === 'succeeds') {
         gated = false;
         release();
-        await until(async () => calls.length === 4, 20_000);
+        await until(async () => calls.length === 4);
         expect(calls.slice(1).sort()).toEqual(['plan A', 'plan B', 'run']);
-        await until(async () => (await api.getTicket(ticket.id)).state === 'merged', 20_000);
+        await until(async () => (await api.getTicket(ticket.id)).state === 'merged');
         await until(async () => (await api.getPlan(planA.id)).status === 'asking' && (await api.getPlan(planB.id)).status === 'asking');
       } else {
         release();
         await until(async () => (await api.getPlan(planA.id)).status === 'paused' && (await api.getPlan(planB.id)).status === 'paused'
-          && (await api.getTicket(ticket.id)).state === 'paused', 20_000);
+          && (await api.getTicket(ticket.id)).state === 'paused');
         await clock.advance(minutes(10) - 1); // the next step, counted from the probe's rejection
-        await delay(1_000);
+        await untilIdle();
         expect(calls).toHaveLength(2);
       }
     },
@@ -456,7 +456,7 @@ describe('usage, Cost and quota', () => {
     // Codex's backoff ends; the Ticket is its probe and runs there within one window.
     await clock.advance(minutes(5));
     for (let s = 0; s < 60 && started.length === 0; s += 5) {
-      await delay(50);
+      await untilIdle();
       await clock.advance(5_000);
     }
     await until(async () => started.length === 1);
@@ -475,16 +475,15 @@ describe('usage, Cost and quota', () => {
       const recorded = (await api.getTicket(ticket.id)).reviews;
       return recorded.length === n && recorded.every((review) => review.endedAt);
     };
-    // Generous waits: under a full parallel run a Run, its PR and a Review checkout are slow.
-    await until(() => ended(1), 20_000);
+        await until(() => ended(1));
 
     for (const window of [5, 10]) {
       const calls = reviews();
       clock.advance(minutes(window) - 1);
-      await delay(1_000); // longer than a Review checkout takes: a wrongly freed Review would start
+      await untilIdle();
       expect(reviews()).toBe(calls);
       clock.advance(1);
-      await until(() => ended(calls + 1), 20_000);
+      await until(() => ended(calls + 1));
       expect(reviews()).toBe(calls + 1);
     }
     await merged;
