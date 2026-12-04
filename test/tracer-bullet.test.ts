@@ -124,6 +124,7 @@ describe('a hand-made Two-way Ticket on the fake Agent', () => {
       const detail = await api.getTicket(ticket.id);
       expect(detail.runs.map((run) => run.outcome)).toEqual(['done']);
       expect(detail.reviews.map((review) => review.verdict)).toEqual(['unclear', 'unclear']);
+      await clock.advance(30_000); // the notification batch window
       expect(notifier.sent).toEqual([expect.objectContaining({ title: "Review couldn't run" })]);
       expect(github.pulls('acme', 'widgets')[0]?.merged).toBe(false);
     } finally {
@@ -216,6 +217,7 @@ describe('a hand-made Two-way Ticket on the fake Agent', () => {
 
   it('notifies nothing when a Two-way Ticket merges itself', async () => {
     await runToMerged();
+    await clock.advance(30_000); // the notification batch window
 
     expect(notifier.sent).toEqual([]);
   });

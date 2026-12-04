@@ -51,7 +51,6 @@ import {
   reviewerTier,
   tierLabel,
 } from './ladder.ts';
-import type { Notifier } from './notifier.ts';
 import { Quota, type QuotaOwner, type TurnOutcome } from './quota.ts';
 import { prSkill } from './pr-skill.ts';
 import type { AmendmentConflict, Cancellation, LabelSwap, ReviewContext, Store, StoredPlan, StoredTicket } from './store.ts';
@@ -95,7 +94,8 @@ export type EngineDeps = {
   github: GitHub;
   agentRunner: AgentRunner;
   clock: Clock;
-  notifier: Notifier;
+  // A PR stopped at the merge Checkpoint, titled with why; the Needs-you tracker notifies it.
+  mergeCheckpoint: (ticketId: number, title: string) => void;
   dataFolder: string;
   log: (message: string, error?: unknown) => void;
   // Stops the Target Repo's Planner work and waits until it has let go of the repo's folder.
@@ -2022,9 +2022,7 @@ export class Engine {
     if (frozen(this.deps.store.getTicket(ticket.id)!)) return;
     this.deps.store.updateTicket(ticket.id, { state: 'awaiting-merge', fixUp: null });
     this.emit(ticket.id);
-    if (this.deps.store.notificationSettings().mergeCheckpoint) {
-      this.deps.notifier.notify({ title, body: `${ticket.repo} #${ticket.issueNumber}: ${ticket.title}` });
-    }
+    this.deps.mergeCheckpoint(ticket.id, title);
   }
 
   private async review(ticket: StoredTicket, repo: TargetRepo, context: ReviewContext, workSignal: AbortSignal): Promise<void> {

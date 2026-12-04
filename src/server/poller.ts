@@ -25,6 +25,8 @@ export class GitHubPoller {
     engine: Engine;
     clock: Clock;
     log: (message: string, error?: unknown) => void;
+    // After each poll: whether every Target Repo was read (true with none to read).
+    polled?: (ok: boolean) => void;
   };
 
   constructor(deps: GitHubPoller['deps']) {
@@ -56,7 +58,10 @@ export class GitHubPoller {
   private async pollAll(): Promise<void> {
     const { store, github, engine, clock, log } = this.deps;
     const repos = store.listTargetRepos();
-    if (!repos.length) return;
+    if (!repos.length) {
+      this.deps.polled?.(true); // nothing to reach
+      return;
+    }
     let failed = false;
     for (const repo of repos) {
       try {
@@ -73,5 +78,6 @@ export class GitHubPoller {
       }
     }
     this.health = { github: failed ? 'poll-failed' : 'reachable', lastPollAt: clock.now().toISOString() };
+    if (!this.stopped) this.deps.polled?.(!failed);
   }
 }

@@ -131,6 +131,18 @@ This needs the real GitHub client (#43) as well as the Claude Code adapter. Unti
 - [ ] The commit on the PR is authored with your usual name and email.
 - [ ] The Run and Review records show non-zero tokens and a Cost.
 - [ ] Optional: register a second issue at `model:codex:gpt-6.2-sol/low`. It runs at `claude:sonnet/medium`, never on Codex.
+- [ ] No OS notification appears for the auto-merge, even 30 s after it, and the Needs-you count stays at 0.
+
+### OS notification
+
+This needs no GitHub client: it uses the gh login check, which runs every 5 minutes. It logs `gh` out, so have `gh auth login` at hand. On Windows, Focus assist (Do not disturb) hides toasts; turn it off first.
+
+1. With `npm start` running and the dashboard open, run `gh auth logout`.
+2. Within about 5½ minutes (the next login check, then the 30 s batch window), check:
+   - [ ] An OS notification "gh is logged out" appears (on Windows a toast sent by Windows PowerShell). Nothing else, such as a console window, flashes up.
+   - [ ] The dashboard's Needs-you count shows 1, the tab title starts with `(1)` and the favicon has a red dot.
+   - [ ] Clicking the notification opens the dashboard at Settings (`http://127.0.0.1:4317/#/settings`) in the default browser. On macOS and Linux it shows no click-through; that is expected.
+3. Run `gh auth login`. Within about 5 minutes the count drops to 0, and no further notification appears.
 
 ### Clean up
 

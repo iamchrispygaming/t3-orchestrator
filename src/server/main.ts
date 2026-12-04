@@ -13,7 +13,7 @@ import { systemClock } from './clock.ts';
 import { discoverCodex } from './codex-code.ts';
 import { resolveDataFolder } from './data-folder.ts';
 import { ghCliAuth, GhNotLoggedIn } from './gh-auth.ts';
-import { silentNotifier } from './notifier.ts';
+import { osNotifier } from './os-notifier.ts';
 import { startServer, type StartDeps } from './server.ts';
 import { unwiredGitHub } from './unwired.ts';
 
@@ -48,7 +48,7 @@ export function realDependencies(env: NodeJS.ProcessEnv = process.env): RealDepe
       readAgentQuota: (signal) => codex.readQuota(join(resolveDataFolder(env), 'codex-quota'), signal),
     }),
     clock: systemClock,
-    notifier: silentNotifier,
+    notifier: osNotifier(),
   };
 }
 

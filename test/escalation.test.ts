@@ -225,6 +225,7 @@ describe('Escalation', () => {
     const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 7, tier: haiku, door: 'one-way' });
     await collect(events, ticket.id, (t) => t.state === 'awaiting-merge');
     expect((await api.getTicket(ticket.id)).reviews).toEqual([]);
+    await clock.advance(30_000); // the notification batch window
     expect(notifier.sent).toEqual([]);
   });
 

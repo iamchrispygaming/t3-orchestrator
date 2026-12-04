@@ -12,6 +12,10 @@ export class FakeGhAuth implements GhAuth {
     this.current = null;
   }
 
+  logIn(token: string): void {
+    this.current = token;
+  }
+
   async token(): Promise<string | null> {
     return this.current;
   }
