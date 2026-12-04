@@ -724,9 +724,7 @@ export class Engine {
           if (state === 'waiting' || state === 'ready') store.updateTicket(id, { state: store.unmetBlockers(id) === 0 ? 'ready' : 'waiting' });
         }
         for (const entry of removed) {
-          if (entry.ticket) {
-            store.updateTicket(entry.ticket.id, { state: 'cancelled', handbackReason: null, pausedFrom: null, quotaHold: null, fixUp: null });
-          }
+          if (entry.ticket) this.endCancelled(store.getTicket(entry.ticket.id)!);
         }
         store.savePublishedIssues(plan.id, [live.spec, ...draft.tickets.map((t) => issues.get(t.key)!)]);
         store.markPlanApproved(plan.id, approvedPlanId);
@@ -734,6 +732,10 @@ export class Engine {
         return ids;
       });
       for (const id of [...ids, ...removed.flatMap((t) => (t.ticket ? [t.ticket.id] : []))]) this.emit(id);
+      for (const entry of removed) {
+        const ticket = entry.ticket && store.getTicket(entry.ticket.id)!;
+        if (ticket?.state === 'cancelled') this.track(this.stopCancelledTicket(ticket, repo));
+      }
       const approved = store.getApprovedPlan(approvedPlanId)!;
       return { ...approved, spec: live.spec, tickets: ids.map((id) => publicTicket(store.getTicket(id)!)) };
     } finally {
@@ -761,7 +763,7 @@ export class Engine {
       if (current.state === 'merged' || current.state === 'cancelled') continue;
       store.transaction(() => {
         if (issue.state === 'closed') {
-          store.updateTicket(id, { state: 'cancelled', handbackReason: null, pausedFrom: null, quotaHold: null, fixUp: null });
+          this.endCancelled(current);
           return;
         }
         store.syncTicketText(id, { title: issue.title, body: issue.body });
@@ -773,6 +775,8 @@ export class Engine {
         if (state === 'waiting' || state === 'ready') store.updateTicket(id, { state: store.unmetBlockers(id) === 0 ? 'ready' : 'waiting' });
       });
       this.emit(id);
+      const after = store.getTicket(id)!;
+      if (after.state === 'cancelled') this.track(this.stopCancelledTicket(after, repo));
     }
   }
 
@@ -949,6 +953,16 @@ export class Engine {
     if (store.getTicket(id)!.state === 'merged') return;
     this.markCancelled(id);
     await this.stopCancelledTicket(store.getTicket(id)!, repo);
+  }
+
+  // A Ticket an amendment removed, or whose issue it already closed: Cancelled the way
+  // a cancellation ends, so housekeeping sees when it finished and its folders follow
+  // the same rule (a Handback or Taken-over worktree is kept). The caller stops its work
+  // and cleans up with stopCancelledTicket once the transaction is committed.
+  private endCancelled(ticket: StoredTicket): void {
+    const { store, clock } = this.deps;
+    if (!ticket.cancellation) store.updateTicket(ticket.id, { cancellation: { from: ticket.state, reason: 'plan' } });
+    store.finishTicket(ticket.id, 'cancelled', clock.now());
   }
 
   private markCancelled(id: number): void {

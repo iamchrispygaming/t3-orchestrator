@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createServer, type Server } from '../src/server/server.ts';
@@ -534,7 +535,10 @@ describe('Plan amendments', () => {
     expect((await settled(replan.id)).diff!.removed).toEqual([{ key: 'T1', issueNumber: t1.issueNumber, title: 'Ticket T1' }]);
 
     await api.approvePlan(replan.id);
-    expect(await api.getTicket(t1.id)).toMatchObject({ state: 'cancelled' });
+    // Cancelled as any cancellation ends: a handed-back worktree is kept, and said where.
+    const worktree = join(root, 'data', 'repos', 'acme', 'widgets', 'work', String(t1.issueNumber));
+    expect(await api.getTicket(t1.id)).toMatchObject({ state: 'cancelled', keptFolders: { worktree } });
+    expect(existsSync(worktree)).toBe(true);
     expect(github.issue('acme', 'widgets', t1.issueNumber)!.state).toBe('closed');
     expect(github.pulls('acme', 'widgets').find((p) => p.number === prNumber)).toMatchObject({
       state: 'closed', merged: false, comments: [expect.stringContaining('removed its Ticket')],
