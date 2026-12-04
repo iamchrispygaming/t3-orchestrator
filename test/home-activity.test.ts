@@ -261,4 +261,42 @@ describe('Home and Activity', () => {
     expect(home.yourTurn).toEqual([]);
     expect(home.headline).toBe('Nothing new since you last looked.');
   });
+
+  it("calls a quick merge on GitHub the user's when the Target Repo has auto-merge switched off", async () => {
+    agent.script('run', succeeds).script('review', () => approve());
+    const { api } = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    await api.updateSettings({ repoSettings: { [repo.id]: { autoMerge: false } } });
+    const lastLooked = clock.now().toISOString();
+    const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 7, tier: haiku, door: 'two-way' });
+    await until(api, ticket.id, 'awaiting-merge');
+
+    // Merged on GitHub at once: one poll later, well inside a minute of the approving Review.
+    github.mergeOnGitHub('acme', 'widgets', (await api.getTicket(ticket.id)).prNumber!);
+    await untilIdle();
+    await clock.advance(GITHUB_POLL_INTERVAL_MS);
+    await until(api, ticket.id, 'merged');
+
+    expect((await api.getHome({ since: lastLooked })).doneWithoutYou).toEqual([]);
+    expect((await api.getActivity({ filter: 'auto-merged' })).days).toEqual([]);
+    const you = (await api.getActivity({ filter: 'you' })).days.flatMap((d) => d.events);
+    expect(you[0]).toMatchObject({ kind: 'merged', actor: 'you', title: '#7 Add a greeting file merged', ticketId: ticket.id });
+  });
+
+  it('compares last-seen times as instants, however they are written', async () => {
+    agent.script('run', succeeds).script('review', () => approve());
+    const { api } = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    // The Ticket auto-merges at 09:00:00.500Z, half a second after the cutoff.
+    clock.lag(500);
+    const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 7, tier: haiku, door: 'two-way' });
+    await until(api, ticket.id, 'merged');
+    const [merge] = (await api.getActivity({ filter: 'auto-merged' })).days.flatMap((d) => d.events);
+    expect(merge!.at).toBe('2026-01-01T09:00:00.500Z');
+
+    const short = await api.getHome({ since: '2026-01-01T09:00:00Z' });
+    const long = await api.getHome({ since: '2026-01-01T09:00:00.000Z' });
+    expect(short.doneWithoutYou).toMatchObject([{ kind: 'auto-merged', ticketId: ticket.id }]);
+    expect({ ...short, since: null }).toEqual({ ...long, since: null });
+  });
 });

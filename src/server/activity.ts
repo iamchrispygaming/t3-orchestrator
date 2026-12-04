@@ -4,8 +4,9 @@
 //
 // What the records cannot tell, and how it is read instead:
 // - Who merged a Ticket. A merge that followed its approving Review within
-//   AUTO_MERGE_WINDOW_MS on a Two-way Ticket is the Orchestrator's auto-merge;
-//   any other merge is the user's (at the merge Checkpoint, or on GitHub).
+//   AUTO_MERGE_WINDOW_MS on a Two-way Ticket, in a Target Repo with auto-merge
+//   switched on, is the Orchestrator's auto-merge; any other merge is the user's
+//   (at the merge Checkpoint, or on GitHub).
 // - When a Handback happened. A Ticket handed back now counts from its last Run
 //   or Review; an earlier Handback that was retried since shows only when its Run
 //   ended in one (a user stop, a needed permission, the CI wait running out).
@@ -179,7 +180,7 @@ function handbackOf(ticket: Ticket, { runs, reviews }: ActivityRecords) {
 
 function autoMerged(ticket: Ticket, { reviews }: ActivityRecords): boolean {
   const review = reviews.findLast((r) => r.ticketId === ticket.id && r.endedAt);
-  if (ticket.door !== 'two-way' || review?.verdict !== 'approve' || !ticket.finishedAt) return false;
+  if (!ticket.autoMerge || ticket.door !== 'two-way' || review?.verdict !== 'approve' || !ticket.finishedAt) return false;
   const gap = Date.parse(ticket.finishedAt) - Date.parse(review.endedAt!);
   return gap >= 0 && gap <= AUTO_MERGE_WINDOW_MS;
 }
@@ -209,8 +210,12 @@ export function activityFeed(records: ActivityRecords, query: ActivityQuery): Ac
   return { days };
 }
 
+// `since` is an ISO 8601 instant (the server rejects any other); instants are
+// compared, not strings, so `09:00:00Z` and `09:00:00.000Z` are the same cutoff.
 export function home(records: ActivityRecords, since: string | null): Home {
-  const isNew = (at: string | null) => since === null || (at !== null && at > since);
+  const sinceMs = since === null ? null : Date.parse(since);
+  if (Number.isNaN(sinceMs)) throw new RangeError(`Not a time: ${since}`);
+  const isNew = (at: string | null) => sinceMs === null || (at !== null && Date.parse(at) > sinceMs);
   const yourTurn: YourTurnItem[] = [];
 
   for (const ticket of records.tickets) {

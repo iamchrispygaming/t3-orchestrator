@@ -863,6 +863,7 @@ export class Store {
       ...toTicket(row),
       planId: row.plan_id == null ? null : Number(row.plan_id),
       finishedAt: row.finished_at == null ? null : String(row.finished_at),
+      autoMerge: this.repoSettings(Number(row.repo_id)).autoMerge,
     }));
     const history = (table: 'runs' | 'reviews') => this.db.prepare(
       `SELECT x.* FROM ${table} x JOIN tickets t ON t.id = x.ticket_id JOIN target_repos r ON r.id = t.repo_id
@@ -894,7 +895,8 @@ export class Store {
 }
 
 export type ActivityRecords = {
-  tickets: (StoredTicket & { planId: number | null; finishedAt: string | null })[];
+  // autoMerge: the Ticket's Target Repo setting now (no merge records who merged it).
+  tickets: (StoredTicket & { planId: number | null; finishedAt: string | null; autoMerge: boolean })[];
   runs: { ticketId: number; tier: ModelTier; endedAt: string | null; outcome: RunOutcomeKind | null; reason: string | null }[];
   reviews: { ticketId: number; tier: ModelTier; endedAt: string | null; verdict: ReviewRecord['verdict']; findings: string | null }[];
   plans: (StoredPlan & { repo: string; messages: PlanMessage[] })[];

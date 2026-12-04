@@ -41,11 +41,11 @@ export function clockTime(iso: string): string {
 }
 
 // The time the user last looked, read once per visit to Home (the initializer
-// only reads, so a double render reads the same value); this visit becomes the next one.
-function useSince(): string | undefined {
+// only reads, so a double render reads the same value), and when this visit began.
+function useSince(): { since: string | undefined; visitedAt: string } {
   const [since] = useState(readLastLooked);
-  useEffect(() => writeLastLooked(new Date().toISOString()), []);
-  return since;
+  const [visitedAt] = useState(() => new Date().toISOString());
+  return { since, visitedAt };
 }
 
 function ActionLink({ item }: { item: YourTurnItem }) {
@@ -73,9 +73,16 @@ function Group({ title, children, empty }: { title: string; children: ReactNode[
 }
 
 export function HomePage({ tickets, plans }: { tickets: Ticket[]; plans: Plan[] }) {
-  const since = useSince();
+  const { since, visitedAt } = useSince();
   const [home, setHome] = useState<Home | null>(null);
   const [failed, setFailed] = useState(false);
+
+  // This visit becomes the next "last looked" only once its summary has been shown;
+  // a visit whose load failed leaves the earlier cutoff in place.
+  const shown = home !== null;
+  useEffect(() => {
+    if (shown) writeLastLooked(visitedAt);
+  }, [shown, visitedAt]);
 
   // Refetched whenever a Ticket or Plan changes, with the same "last looked".
   useEffect(() => {
