@@ -175,6 +175,8 @@ const NOT_FAILURES: RunOutcomeKind[] = ['quota-hit', 'interrupted'];
 export const defaultParallelLimits: ParallelLimits = { claude: 2, codex: 2 };
 export const defaultLogRetentionDays = 30;
 export const BACKUPS_KEPT = 3;
+// The schema version a fully migrated database has (its user_version).
+export const SCHEMA_VERSION = migrations.length;
 
 export type StoredApprovedPlan = { id: number; repoId: number; approvedAt: string };
 
