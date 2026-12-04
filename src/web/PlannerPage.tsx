@@ -23,12 +23,13 @@ const STATUS: Record<PlanStatus, { label: string; style: string }> = {
   publishing: { label: 'Publishing', style: 'text-blue-400 bg-blue-500/10' },
   approved: { label: 'Approved', style: 'text-violet-300 bg-violet-400/10' },
   paused: { label: 'Paused for quota', style: 'text-orange-300 bg-orange-400/10' },
+  cancelled: { label: 'Cancelled', style: 'text-zinc-400 bg-white/5' },
 };
 
 // The draft can be edited directly whenever the Planner is not mid-turn and approval hasn't started.
 const editable = (plan: Plan) =>
   plan.draft !== null && (plan.status === 'asking' || plan.status === 'drafted' || plan.status === 'failed' || plan.status === 'paused');
-const isOpen = (plan: Plan) => plan.status !== 'approved';
+const isOpen = (plan: Plan) => plan.status !== 'approved' && plan.status !== 'cancelled';
 
 function planTitle(plan: Plan): string {
   if (plan.draft) return plan.draft.spec.title;
@@ -272,7 +273,7 @@ function Chat({ plan, repo }: { plan: Plan; repo: string }) {
   const [{ answers, text }, setUnsent] = useUnsent(plan.id, round?.number ?? null);
   const action = useAction();
   const end = useRef<HTMLDivElement>(null);
-  const closed = plan.status === 'publishing' || plan.status === 'approved';
+  const closed = plan.status === 'publishing' || plan.status === 'approved' || plan.status === 'cancelled';
   const paused = plan.status === 'paused';
 
   useEffect(() => end.current?.scrollIntoView({ block: 'end' }), [plan.messages.length, plan.status]);
@@ -528,6 +529,11 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
   const oneWay = draft?.tickets.filter((t) => t.door === 'one-way').length ?? 0;
   const indexOf = new Map(draft?.tickets.map((t, i) => [t.key, i + 1]));
 
+  async function cancel() {
+    if (!confirm('Cancel this Plan? Every unmerged Ticket is cancelled, its Run stopped and its pull request closed with a comment, and the Spec issue is closed.')) return;
+    await action.run(() => api.cancelPlan(plan.id));
+  }
+
   async function discard() {
     if (!confirm('Discard this Plan draft and its chat? Nothing is on GitHub yet, so nothing there changes.')) return;
     if ((await action.run(() => api.discardPlan(plan.id).then(() => true))) === true) onDiscarded();
@@ -538,7 +544,7 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto px-6 py-5">
         <div className="flex items-center gap-2">
           <b className="text-base">Plan draft</b>
-          {plan.status === 'approved' ? (
+          {plan.status === 'approved' || plan.status === 'cancelled' ? (
             <span className="rounded-md bg-violet-400/10 px-2 py-0.5 text-xs font-semibold text-violet-300">on GitHub</span>
           ) : (
             <span className="rounded-md bg-amber-400/10 px-2 py-0.5 text-xs font-semibold text-amber-300">not on GitHub yet</span>
@@ -615,9 +621,13 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
       </div>
 
       <div className="flex flex-wrap items-center gap-2.5 border-t border-line px-6 py-3.5">
-        {plan.status === 'approved' ? (
+        {plan.status === 'approved' || plan.status === 'cancelled' ? (
           <>
-            <span className="text-sm text-violet-300">Approved.</span>
+            {plan.status === 'approved' ? (
+              <span className="text-sm text-violet-300">Approved.</span>
+            ) : (
+              <span className="text-sm text-mute">Cancelled.</span>
+            )}
             {plan.specIssue && (
               <a
                 className="text-sm text-blue-400 underline"
@@ -631,6 +641,12 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
             <a className="text-sm text-blue-400 underline" href="#/tickets">
               See its Tickets
             </a>
+            {plan.status === 'approved' && (
+              <button className={`${button} ml-auto`} disabled={action.busy} onClick={() => void cancel()}>
+                Cancel plan
+              </button>
+            )}
+            {action.error && <span role="alert" className="text-sm text-red-300">{action.error}</span>}
           </>
         ) : (
           <>

@@ -21,6 +21,7 @@ export type FakePullRequest = NewPullRequest & {
   merged: boolean;
   mergeMethod: MergeMethod | null;
   comments: string[];
+  headRepo?: { owner: string; name: string } | null; // default: the repo itself
 };
 
 // A blocking issue: a number in the same repo, or an issue in another repo.
@@ -57,13 +58,20 @@ export class FakeGitHub implements GitHub {
 
   async reopenPullRequest(owner: string, name: string, number: number): Promise<void> {
     this.maybeFail('reopenPullRequest');
+    const hold = this.reopenHold;
+    if (hold) {
+      this.reopenHold = undefined;
+      hold.arrived();
+      await hold.released;
+    }
     const pull = this.pull(owner, name, number);
     if (pull.merged) throw new Error(`PR #${number} was merged`);
     pull.state = 'open';
     this.repo(owner, name).version++;
   }
 
-  closePullRequest(owner: string, name: string, number: number): void {
+  async closePullRequest(owner: string, name: string, number: number): Promise<void> {
+    this.maybeFail('closePullRequest');
     this.openPull(owner, name, number).state = 'closed';
     this.repo(owner, name).version++;
   }
@@ -73,6 +81,8 @@ export class FakeGitHub implements GitHub {
   private issueGate: Promise<void> | null = null;
   private issueLookupStarted: (() => void) | null = null;
   private issueHolds: (Hold & { key: string; skip: number })[] = [];
+  private pullHolds: (Hold & { key: string })[] = [];
+  private reopenHold: Hold | undefined;
   private createHold: (Hold & { number?: number }) | undefined;
   private loseCreateIssueAfter: number | null = null;
   private readRepoHolds = new Map<string, Hold>();
@@ -90,7 +100,7 @@ export class FakeGitHub implements GitHub {
       },
     };
   }
-  private failing = new Set<keyof GitHub>();
+  private failing = new Map<keyof GitHub, number>();
 
   addRepo(owner: string, name: string, remotePath: string, defaultBranch = 'main'): void {
     this.repos.set(`${owner}/${name}`.toLowerCase(), {
@@ -126,7 +136,7 @@ export class FakeGitHub implements GitHub {
   }
 
   // Closes an issue by hand, or as a merged PR naming it would.
-  closeIssue(owner: string, name: string, number: number, { byMergedPullRequest = false } = {}): void {
+  async closeIssue(owner: string, name: string, number: number, { byMergedPullRequest = false } = {}): Promise<void> {
     const repo = this.repo(owner, name);
     const issue = repo.issues.get(number);
     if (!issue) throw new Error(`no issue #${number} on ${owner}/${name}`);
@@ -168,8 +178,27 @@ export class FakeGitHub implements GitHub {
   }
 
   // The next call to `method` fails, as if GitHub were unreachable.
-  failNext(method: keyof GitHub): void {
-    this.failing.add(method);
+  // The next `times` calls of `method` fail.
+  failNext(method: keyof GitHub, times = 1): void {
+    this.failing.set(method, times);
+  }
+
+  // Delays the answer to the next getPullRequest for this PR until `release()`: the
+  // answer is the PR's state when the call arrived, so it goes stale while held.
+  holdGetPullRequest(owner: string, name: string, number: number) {
+    const arrival = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    this.pullHolds.push({ key: this.issueKey(owner, name, number), arrived: arrival.resolve, released: release.promise });
+    return { arrived: arrival.promise, release: () => release.resolve() };
+  }
+
+  // Delays the next reopenPullRequest: the PR reopens on GitHub only at `release()`,
+  // as a slow write would land late.
+  holdReopenPullRequest() {
+    const arrival = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    this.reopenHold = { arrived: arrival.resolve, released: release.promise };
+    return { arrived: arrival.promise, release: () => release.resolve() };
   }
 
   // Delays the answer to a coming getIssue for this issue until `release()`, as a
@@ -209,7 +238,11 @@ export class FakeGitHub implements GitHub {
   }
 
   // Someone opens a PR on GitHub (not the Orchestrator). Returns its number.
-  openPullRequestOnGitHub(owner: string, name: string, pr: Omit<NewPullRequest, 'draft'>): number {
+  openPullRequestOnGitHub(
+    owner: string,
+    name: string,
+    pr: Omit<NewPullRequest, 'draft'> & { headRepo?: { owner: string; name: string } | null },
+  ): number {
     const repo = this.repo(owner, name);
     const number = this.nextNumber++;
     repo.pulls.push({ ...pr, draft: false, number, state: 'open', merged: false, mergeMethod: null, comments: [] });
@@ -288,10 +321,11 @@ export class FakeGitHub implements GitHub {
   async ensureIssueComment({ owner, name, number }: IssueRef, body: string): Promise<void> {
     this.maybeFail('ensureIssueComment');
     const repo = this.repo(owner, name);
-    const issue = repo.issues.get(number);
-    if (!issue) throw new Error(`no issue #${number} on ${owner}/${name}`);
-    if (!issue.comments.includes(body)) {
-      issue.comments.push(body);
+    // Pull requests are issues too on GitHub: a PR number gets a PR comment.
+    const target = repo.pulls.find((p) => p.number === number) ?? repo.issues.get(number);
+    if (!target) throw new Error(`no issue #${number} on ${owner}/${name}`);
+    if (!target.comments.includes(body)) {
+      target.comments.push(body);
       repo.version++;
     }
   }
@@ -437,6 +471,7 @@ export class FakeGitHub implements GitHub {
       pullRequests: [...repo.pulls].reverse().map((p) => ({
         number: p.number,
         head: p.head,
+        headRepo: p.headRepo === undefined ? { owner, name } : p.headRepo && { ...p.headRepo },
         base: p.base,
         state: p.merged ? 'merged' : p.state,
         closingIssues: closingIssues(owner, name, p.body),
@@ -448,7 +483,14 @@ export class FakeGitHub implements GitHub {
     this.record('getPullRequest', owner, name);
     const pr = this.repo(owner, name).pulls.find((p) => p.number === number);
     if (!pr) throw new Error(`no PR #${number} on ${owner}/${name}`);
-    return { state: pr.merged ? 'merged' : pr.state };
+    const answer = { state: pr.merged ? 'merged' as const : pr.state };
+    const hold = this.pullHolds.find((h) => h.key === this.issueKey(owner, name, number));
+    if (hold) {
+      this.pullHolds.splice(this.pullHolds.indexOf(hold), 1);
+      hold.arrived();
+      await hold.released;
+    }
+    return answer;
   }
 
   private blockerRefs(owner: string, name: string, number: number): IssueRef[] {
@@ -492,7 +534,11 @@ export class FakeGitHub implements GitHub {
   }
 
   private maybeFail(method: keyof GitHub): void {
-    if (this.failing.delete(method)) throw new Error(`GitHub ${method} failed: 502 Bad Gateway`);
+    const left = this.failing.get(method);
+    if (left === undefined) return;
+    if (left <= 1) this.failing.delete(method);
+    else this.failing.set(method, left - 1);
+    throw new Error(`GitHub ${method} failed: 502 Bad Gateway`);
   }
 
   private openPull(owner: string, name: string, number: number): FakePullRequest {

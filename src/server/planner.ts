@@ -198,6 +198,7 @@ export class Planner {
   }
 
   private requireEditable(plan: Pick<Plan, 'id' | 'status'>): void {
+    if (plan.status === 'cancelled') throw new PlanBusy(`Plan ${plan.id} was cancelled`);
     if (plan.status === 'approved' || plan.status === 'publishing') {
       throw new PlanBusy(`Plan ${plan.id} is being approved or is already approved`);
     }
@@ -317,12 +318,12 @@ export class Planner {
     const { sessionId: _sessionId, publishedIssues, ...rest } = plan;
     return {
       ...rest,
-      ...(plan.status === 'approved' ? { specIssue: publishedIssues[0] } : {}),
+      ...(plan.approvedPlanId !== undefined ? { specIssue: publishedIssues[0] } : {}),
       messages: this.deps.store.listPlanMessages(plan.id),
     };
   }
 
-  private emit(id: number): void {
+  emit(id: number): void {
     const plan = this.deps.store.getPlan(id);
     if (!plan) return;
     const event: PlanEvent = { type: 'plan', plan: this.publicPlan(plan) };

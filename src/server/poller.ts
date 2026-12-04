@@ -61,11 +61,11 @@ export class GitHubPoller {
     for (const repo of repos) {
       try {
         const probe = await github.detectChanges(repo.owner, repo.name, this.etags.get(repo.id) ?? null);
-        if (probe.changed) {
+        if (probe.changed || engine.needsReconciliation(repo.id)) {
           const read = engine.beginLabelRead();
           const snapshot = await github.readRepo(repo.owner, repo.name);
           // Retry when any labels were skipped because a newer issue read overtook the poll.
-          if (engine.reconcile(repo.id, snapshot, read)) this.etags.set(repo.id, probe.etag);
+          if (await engine.reconcile(repo.id, snapshot, read)) this.etags.set(repo.id, probe.etag);
         }
       } catch (error) {
         failed = true;

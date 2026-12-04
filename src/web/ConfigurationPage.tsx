@@ -103,7 +103,7 @@ function Ladder({ ladder, tickets, showTickets, onEdit }: {
 }) {
   const [dragged, setDragged] = useState<string | null>(null);
   const rows = ladder.toReversed();
-  const active = tickets.filter(({ state }) => state !== 'merged' && state !== 'taken-over');
+  const active = tickets.filter(({ state }) => state !== 'merged' && state !== 'taken-over' && state !== 'cancelled');
   const rungTickets = (tier: ModelTier) => active.filter((ticket) =>
     tierKey(ticket.tier) === tierKey(tier) || (ticket.reviewTier && tierKey(ticket.reviewTier) === tierKey(tier)),
   );

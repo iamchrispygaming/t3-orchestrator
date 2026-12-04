@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from '../src/server/server.ts';
+import { SCHEMA_VERSION } from '../src/server/store.ts';
 import type { ModelTier, TicketState } from '../src/shared/api.ts';
 import { createApiClient, type ApiClient } from '../src/web/api.ts';
 import { approve, done, drafted, FakeAgentRunner, hang } from './support/fake-agent-runner.ts';
@@ -294,6 +295,12 @@ describe('housekeeping', () => {
       }
     };
 
+    // One backup per pending migration of a schema-1 database, numbered on from the last;
+    // the last three kept are the three schemas before the current one.
+    const perUpgrade = SCHEMA_VERSION - 1;
+    const lastThree = (lastSeq: number) =>
+      [2, 1, 0].map((back) => `t3o-${String(lastSeq - back).padStart(4, '0')}-v${SCHEMA_VERSION - 1 - back}.db`);
+
     it('backs up each pending migration in order and keeps the last three old schemas', async () => {
       writeOldDatabase('Add a greeting file');
 
@@ -301,9 +308,9 @@ describe('housekeeping', () => {
 
       expect((await api.getTicket(1)).title).toBe('Add a greeting file'); // migrated and serving
       const backups = readdirSync(backupsDir()).sort();
-      expect(backups).toEqual(['t3o-0009-v9.db', 't3o-0010-v10.db', 't3o-0011-v11.db']);
+      expect(backups).toEqual(lastThree(perUpgrade));
       expect(backups.map(readBackup)).toEqual(
-        [9, 10, 11].map((version) => ({ version, title: 'Add a greeting file' })),
+        [3, 2, 1].map((back) => ({ version: SCHEMA_VERSION - back, title: 'Add a greeting file' })),
       );
     });
 
@@ -316,7 +323,7 @@ describe('housekeeping', () => {
       }
 
       const kept = readdirSync(backupsDir()).sort();
-      expect(kept).toEqual(['t3o-0042-v9.db', 't3o-0043-v10.db', 't3o-0044-v11.db']);
+      expect(kept).toEqual(lastThree(4 * perUpgrade));
       expect(kept.map((file) => readBackup(file).title)).toEqual(['fourth', 'fourth', 'fourth']);
     });
 
@@ -328,11 +335,11 @@ describe('housekeeping', () => {
       writeOldDatabase('second');
       const staged = '.partial-interrupted.db';
       writeFileSync(join(backupsDir(), staged), 'incomplete copy');
-      const blocked = 't3o-0012-v1.db';
+      const blocked = `t3o-${String(perUpgrade + 1).padStart(4, '0')}-v1.db`;
       mkdirSync(join(backupsDir(), blocked));
 
       expect(() => start()).toThrow();
-      const published = ['t3o-0009-v9.db', 't3o-0010-v10.db', 't3o-0011-v11.db'];
+      const published = lastThree(perUpgrade);
       expect(readdirSync(backupsDir()).sort()).toEqual([staged, ...published, blocked]);
       expect(published.map((file) => readBackup(file).title)).toEqual(['first', 'first', 'first']);
       const source = new DatabaseSync(join(dataDir, 't3o.db'), { readOnly: true });
@@ -345,7 +352,7 @@ describe('housekeeping', () => {
       rmdirSync(join(backupsDir(), blocked));
       expect((await start().getTicket(1)).title).toBe('second');
       const kept = readdirSync(backupsDir()).filter((name) => name.startsWith('t3o-')).sort();
-      expect(kept).toEqual(['t3o-0020-v9.db', 't3o-0021-v10.db', 't3o-0022-v11.db']);
+      expect(kept).toEqual(lastThree(2 * perUpgrade));
       expect(kept.map((file) => readBackup(file).title)).toEqual(['second', 'second', 'second']);
     });
 

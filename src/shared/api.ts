@@ -17,7 +17,7 @@ export type Agent = z.infer<typeof agentSchema>;
 
 // paused: quota holds it (every Agent near its limit, or its own Agent ran out
 // mid-Run); it returns to its previous state when quota frees or the user resumes it.
-export const ticketStateSchema = z.enum(['waiting', 'ready', 'running', 'reviewing', 'awaiting-merge', 'merged', 'handback', 'paused', 'taken-over']);
+export const ticketStateSchema = z.enum(['waiting', 'ready', 'running', 'reviewing', 'awaiting-merge', 'merged', 'cancelled', 'handback', 'paused', 'taken-over']);
 export type TicketState = z.infer<typeof ticketStateSchema>;
 
 export const listTicketsQuerySchema = z.object({
@@ -145,6 +145,8 @@ export type ReviewRecord = z.infer<typeof reviewRecordSchema>;
 
 export const ticketDetailSchema = ticketSchema.extend({
   takeover: takeoverSchema.optional(),
+  // A Cancelled Ticket that was handed back or Taken over keeps its folders: they may hold the user's work.
+  keptFolders: z.object({ worktree: z.string(), scratch: z.string() }).optional(),
   runs: z.array(runRecordSchema),
   reviews: z.array(reviewRecordSchema),
   // Live Agent output of its Runs and Reviews since the server started, oldest first.
@@ -202,7 +204,7 @@ export type PlanMessage = z.infer<typeof planMessageSchema>;
 // paused: an unanswered turn is waiting for the Planner Agent's quota.
 // drafted: a draft and no open questions. failed: the last turn broke; replying retries.
 // publishing: approval has started and can be retried. approved: the Tickets are queued.
-export const planStatusSchema = z.enum(['thinking', 'asking', 'drafted', 'failed', 'publishing', 'approved', 'paused']);
+export const planStatusSchema = z.enum(['thinking', 'asking', 'drafted', 'failed', 'publishing', 'approved', 'paused', 'cancelled']);
 export type PlanStatus = z.infer<typeof planStatusSchema>;
 
 export const planSchema = z.object({

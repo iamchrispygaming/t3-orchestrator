@@ -115,6 +115,9 @@ export function createApiClient(fetchFn: FetchFn) {
     async approvePlan(id: number) {
       return approvedPlanSchema.parse(await post(`/api/plans/${id}/approve`, {}));
     },
+    async cancelPlan(id: number) {
+      return planSchema.parse(await post(`/api/plans/${id}/cancel`, {}));
+    },
     async discardPlan(id: number) {
       await call(`/api/plans/${id}`, { method: 'DELETE' });
     },

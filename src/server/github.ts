@@ -30,6 +30,9 @@ export type RepoSnapshot = {
   pullRequests: {
     number: number;
     head: string; // its branch, so a PR is matched to its Ticket even before the Orchestrator records its number
+    // The repository the head branch lives in (`headRepository`; null once a fork is
+    // deleted). A fork can use the same branch name, so a match by branch checks it too.
+    headRepo: { owner: string; name: string } | null;
     base: string;
     state: PullRequestState;
     // The issues it closes when merged (`closingIssuesReferences`).
@@ -45,6 +48,7 @@ export class PullRequestHeadChanged extends Error {}
 export interface GitHub {
   getRepo(owner: string, name: string): Promise<RepoInfo>;
   getIssue(owner: string, name: string, number: number): Promise<Issue>;
+  closeIssue(owner: string, name: string, number: number): Promise<void>;
   createIssue(repo: Omit<IssueRef, 'number'>, issue: NewIssue): Promise<IssueRef>;
   // The issue (open or closed) whose body contains `marker`, or null. Plan publication
   // looks a hidden marker up before each create, so a create whose answer was lost,
@@ -61,6 +65,7 @@ export interface GitHub {
   getBlockers(owner: string, name: string, number: number): Promise<Blocker[]>;
   getPullRequestTitle(owner: string, name: string, number: number): Promise<string>;
   reopenPullRequest(owner: string, name: string, number: number): Promise<void>;
+  closePullRequest(owner: string, name: string, number: number): Promise<void>;
   createPullRequest(owner: string, name: string, pr: NewPullRequest): Promise<{ number: number }>;
   updatePullRequest(owner: string, name: string, number: number, change: { body: string }): Promise<void>;
   commentOnPullRequest(owner: string, name: string, number: number, body: string): Promise<void>;

@@ -53,7 +53,7 @@ import {
 import type { Notifier } from './notifier.ts';
 import { Quota, type QuotaOwner, type TurnOutcome } from './quota.ts';
 import { prSkill } from './pr-skill.ts';
-import type { ReviewContext, Store, StoredPlan, StoredTicket } from './store.ts';
+import type { Cancellation, ReviewContext, Store, StoredPlan, StoredTicket } from './store.ts';
 import { priced } from './usage.ts';
 import { BranchMoved, RepoWorkspace, type TicketFolders } from './workspace.ts';
 
@@ -89,6 +89,7 @@ async function untilAborted<T>(read: Promise<T>, signal: AbortSignal): Promise<T
 }
 
 export type EngineDeps = {
+  planChanged: (id: number) => void;
   store: Store;
   github: GitHub;
   agentRunner: AgentRunner;
@@ -156,6 +157,7 @@ function publicTicket({
   quotaHold: _quotaHold,
   fixUp: _fixUp,
   reviewContext,
+  cancellation: _cancellation,
   ...ticket
 }: StoredTicket): Ticket {
   return ticket.state === 'reviewing' && reviewContext
@@ -211,7 +213,16 @@ export class Engine {
   private labelObservations = new Map<number, number>();
   // Approved merges waiting on the planned door or on conflicting door observations.
   private pendingMerges = new Map<number, { prNumber: number; head: string; read: number }>();
-  private decidingMerge = new Set<number>();
+  // In-flight merge decisions, so a cancellation can wait for one to finish.
+  private decidingMerge = new Map<number, Promise<void>>();
+  // Tickets being cancelled: no merge decision may merge them meanwhile.
+  private cancelling = new Map<number, Promise<void>>();
+  // Retry and Take over in flight, per Ticket: a cancellation waits for them, so a
+  // reopen still on its way to GitHub lands before the cancellation's close and re-read.
+  private handbackActions = new Map<number, Promise<unknown>>();
+  private cancellingPlans = new Map<number, Promise<void>>();
+  private cancelledCleanup = new Map<number, Promise<void>>();
+  private reconciliationNeeded = new Set<number>();
   private deps: EngineDeps;
   private quota: Quota;
 
@@ -331,17 +342,20 @@ export class Engine {
       if (!chosen) throw new Refused('No Agent is connected');
       if (ticket.prNumber !== null) {
         const pr = await github.getPullRequest(repo.owner, repo.name, ticket.prNumber);
+        this.assertHandedBack(id);
         if (pr.state === 'merged') {
           await this.merged(ticket);
           throw new Refused(`Ticket ${id} has already merged`);
         }
         if (pr.state === 'closed') {
           await github.reopenPullRequest(repo.owner, repo.name, ticket.prNumber);
+          // A cancellation that started meanwhile closes it again (see cancelTicketNow).
+          this.assertHandedBack(id);
           // A snapshot taken before the reopen may still be in flight.
           this.labelObservations.set(id, this.beginLabelRead());
         }
       }
-      if (store.getTicket(id)!.state !== 'handback') throw new Refused(`Ticket ${id} is no longer handed back`);
+      this.assertHandedBack(id);
       store.transaction(() => store.updateTicket(id, {
         state: 'ready', tier: chosen, handbackReason: null, pausedFrom: null, quotaHold: null, fixUp: null,
       }));
@@ -362,7 +376,7 @@ export class Engine {
           canStart: () => true, reset: false,
         });
       }
-      if (this.deps.store.getTicket(id)!.state !== 'handback') throw new Refused(`Ticket ${id} is no longer handed back`);
+      this.assertHandedBack(id);
       this.deps.store.transaction(() => this.deps.store.updateTicket(id, {
         state: 'taken-over', handbackReason: null,
       }));
@@ -377,14 +391,28 @@ export class Engine {
     if (!found) throw new NotFound(`no Ticket ${id}`);
     const repo = store.getTargetRepo(found.repoId);
     if (!repo) throw new Refused('The Target Repo was removed');
-    return this.withRepoLock(repo.owner, repo.name, async () => {
+    const work = this.withRepoLock(repo.owner, repo.name, async () => {
       const ticket = store.getTicket(id)!;
       if (ticket.state !== 'handback') throw new Refused(`Ticket ${id} is not handed back`);
+      this.assertHandedBack(id);
       if (!store.getTargetRepo(repo.id) || store.isTargetRepoRemoving(repo.id)) {
         throw new Refused('The Target Repo was removed');
       }
       return action(ticket, repo);
     });
+    const settled = work.then(() => undefined, () => undefined);
+    this.handbackActions.set(id, settled);
+    void settled.then(() => {
+      if (this.handbackActions.get(id) === settled) this.handbackActions.delete(id);
+    });
+    return work;
+  }
+
+  // Retry and Take over act only on a Handback that no cancellation has started on.
+  private assertHandedBack(id: number): void {
+    const ticket = this.deps.store.getTicket(id)!;
+    if (ticket.cancellation) throw new Refused(`Ticket ${id} is being cancelled`);
+    if (ticket.state !== 'handback') throw new Refused(`Ticket ${id} is no longer handed back`);
   }
 
   async stopTicket(id: number): Promise<Ticket> {
@@ -526,25 +554,242 @@ export class Engine {
     return ++this.labelReadSequence;
   }
 
+  async cancelPlan(id: number): Promise<void> {
+    const { store, github } = this.deps;
+    const plan = store.getPlan(id);
+    if (!plan) throw new NotFound(`no Plan ${id}`);
+    if (plan.approvedPlanId === undefined || !plan.publishedIssues[0]) {
+      throw new Refused(`Plan ${id} has no published Spec`);
+    }
+    const repo = store.getTargetRepo(plan.repoId);
+    if (!repo || store.isTargetRepoRemoving(repo.id)) throw new Refused('The Target Repo was removed');
+    const snapshot = await github.readRepo(repo.owner, repo.name);
+    if (!store.getTargetRepo(repo.id) || store.isTargetRepoRemoving(repo.id)) throw new Refused('The Target Repo was removed');
+    const work = this.cancelPublishedPlan(plan, repo, snapshot);
+    this.track(work);
+    try {
+      await work;
+    } catch (error) {
+      this.reconciliationNeeded.add(repo.id);
+      throw error;
+    }
+  }
+
+  needsReconciliation(repoId: number): boolean {
+    return this.reconciliationNeeded.has(repoId);
+  }
+
+  // Cancels a Ticket: remote first, then local, then destructive. (a) Record that
+  // cancellation started, which freezes the Ticket: no new work, no merge decision,
+  // no state change from work still in flight. (b) Close its PR on GitHub with a
+  // comment. (c) Read the PR again: merged meanwhile means Merged, with its folders
+  // kept. (d) Only then mark it Cancelled and clean up. A failed step is retried by
+  // the next poll, and startup resumes a cancellation that started.
+  private cancelTicket(ticket: StoredTicket, repo: TargetRepo, snapshot: RepoSnapshot, reason: Cancellation['reason']): Promise<void> {
+    const existing = this.cancelling.get(ticket.id);
+    if (existing) return existing;
+    const work = this.cancelTicketNow(ticket.id, repo, snapshot, reason).finally(() => this.cancelling.delete(ticket.id));
+    this.cancelling.set(ticket.id, work);
+    return work;
+  }
+
+  private async cancelTicketNow(id: number, repo: TargetRepo, snapshot: RepoSnapshot, reason: Cancellation['reason']): Promise<void> {
+    const { store, github } = this.deps;
+    const before = store.getTicket(id)!;
+    if (before.state === 'merged') return;
+    if (before.state === 'cancelled') return this.stopCancelledTicket(before, repo);
+    // (a) Persist the start before any await, so nothing in flight can move the Ticket on.
+    if (!before.cancellation) {
+      store.updateTicket(id, { cancellation: { from: before.state, reason } });
+      this.emit(id);
+    }
+    this.pendingMerges.delete(id);
+    const active = this.activeWork.get(id);
+    active?.controller.abort('cancelled');
+    await Promise.allSettled([this.decidingMerge.get(id), active?.settled, this.handbackActions.get(id)]);
+
+    // The PR's identity is saved before the first remote write, so a retry or a
+    // restart closes the same PR without needing a snapshot that still shows it.
+    let current = store.getTicket(id)!;
+    if (current.state === 'merged') return;
+    if (current.prNumber === null) {
+      const found = this.snapshotPull(current, repo, snapshot);
+      if (found) {
+        store.updateTicket(id, { prNumber: found.number });
+        this.emit(id);
+        current = store.getTicket(id)!;
+      }
+    }
+    const prNumber = current.prNumber;
+
+    if (prNumber !== null) {
+      const comment = current.cancellation!.reason === 'plan'
+        ? 'Closing this pull request because the Plan was cancelled.'
+        : "Closing this pull request because its Ticket's issue was closed.";
+      // (b) Close it on GitHub, (c) then read it again. Something reopened it in between
+      // (a Retry already under way): close it again. The comment is posted at most once.
+      let state = (await github.getPullRequest(repo.owner, repo.name, prNumber)).state;
+      let closeFailed: { error: unknown } | undefined;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        closeFailed = undefined;
+        if (state === 'open') {
+          try {
+            await github.ensureIssueComment({ owner: repo.owner, name: repo.name, number: prNumber }, comment);
+            await github.closePullRequest(repo.owner, repo.name, prNumber);
+          } catch (error) {
+            closeFailed = { error }; // GitHub refuses to close a PR that merged meanwhile
+          }
+        }
+        state = (await github.getPullRequest(repo.owner, repo.name, prNumber)).state;
+        if (state !== 'open') break;
+      }
+      // A merge that landed before the close wins.
+      if (state === 'merged') {
+        await this.merged(store.getTicket(id)!);
+        return;
+      }
+      if (closeFailed) throw closeFailed.error;
+      // Still open: leave the cancellation in progress for the next poll to finish.
+      if (state === 'open') throw new Error(`Pull request #${prNumber} is still open; cancelling Ticket ${id} again at the next poll`);
+    }
+    // (d) Commit to Cancelled, then the destructive cleanup.
+    if (store.getTicket(id)!.state === 'merged') return;
+    this.markCancelled(id);
+    await this.stopCancelledTicket(store.getTicket(id)!, repo);
+  }
+
+  private markCancelled(id: number): void {
+    // Merged is terminal: a cancellation arriving after the merge does not undo it.
+    if (this.deps.store.getTicket(id)!.state === 'merged') return;
+    this.deps.store.finishTicket(id, 'cancelled', this.deps.clock.now());
+  }
+
+  // Where a Cancelled Ticket's folders were kept: a Handback or Taken-over worktree
+  // may hold the user's uncommitted work, so cancellation never deletes it.
+  keptFolders(id: number): TicketFolders | undefined {
+    const ticket = this.deps.store.getTicket(id);
+    if (ticket?.state !== 'cancelled' || !keepsFolders(ticket)) return undefined;
+    const repo = this.deps.store.getTargetRepo(ticket.repoId);
+    if (!repo || this.deps.store.isTargetRepoRemoving(repo.id)) return undefined;
+    return new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name).ticketFolders(ticket.issueNumber);
+  }
+
+  private stopCancelledTicket(ticket: StoredTicket, repo: TargetRepo): Promise<void> {
+    const existing = this.cancelledCleanup.get(ticket.id);
+    if (existing) return existing;
+    const active = this.activeWork.get(ticket.id);
+    this.pendingMerges.delete(ticket.id);
+    this.labelObservations.delete(ticket.id);
+    active?.controller.abort('cancelled');
+    this.emit(ticket.id);
+    const cleanup = this.cleanCancelledTicket(ticket, repo, active?.settled).catch((error) => {
+      this.cancelledCleanup.delete(ticket.id);
+      throw error;
+    });
+    this.cancelledCleanup.set(ticket.id, cleanup);
+    return cleanup;
+  }
+
+  // A Taken-over Ticket's PR is whichever one the user opened from its branch.
+  // A match by branch needs the branch in the Target Repo itself, not a fork.
+  private snapshotPull(ticket: StoredTicket, repo: TargetRepo, snapshot: RepoSnapshot) {
+    const fromBranch = (pr: RepoSnapshot['pullRequests'][number]) =>
+      pr.head === ticket.branch && pr.base === repo.defaultBranch && pr.headRepo !== null &&
+      `${pr.headRepo.owner}/${pr.headRepo.name}`.toLowerCase() === `${repo.owner}/${repo.name}`.toLowerCase();
+    if (ticket.state === 'taken-over') return snapshot.pullRequests.find(fromBranch);
+    if (ticket.prNumber !== null) return snapshot.pullRequests.find((pr) => pr.number === ticket.prNumber);
+    return snapshot.pullRequests.find((pr) => fromBranch(pr) &&
+      pr.closingIssues.some((issue) => issue.number === ticket.issueNumber &&
+        `${issue.owner}/${issue.name}`.toLowerCase() === ticket.repo.toLowerCase()));
+  }
+
+  private cancelPublishedPlan(plan: StoredPlan, repo: TargetRepo, snapshot: RepoSnapshot): Promise<void> {
+    const current = this.cancellingPlans.get(plan.id);
+    if (current) return current;
+    const { store, github } = this.deps;
+    const tickets = store.listTicketsOfPlan(plan.approvedPlanId!).filter((t) => t.state !== 'merged');
+    const merges = tickets.filter((t) => t.state !== 'cancelled' && this.snapshotPull(t, repo, snapshot)?.state === 'merged');
+    const cancelled = tickets.filter((t) => !merges.includes(t));
+    if (cancelled.length === 0) return Promise.all(merges.map((t) => this.observeExternalMerge(t))).then(() => undefined);
+
+    store.updatePlan(plan.id, { status: 'cancelled' });
+    if (plan.status !== 'cancelled') this.deps.planChanged(plan.id);
+    const cleanup = cancelled.map((ticket) => this.cancelTicket(ticket, repo, snapshot, 'plan'));
+    const spec = plan.publishedIssues[0]!;
+    const closeSpec = async () => {
+      if ((await github.getIssue(spec.owner, spec.name, spec.number)).state === 'open') {
+        await github.closeIssue(spec.owner, spec.name, spec.number);
+      }
+    };
+    const work = Promise.allSettled([...cleanup, ...merges.map((t) => this.observeExternalMerge(t)), closeSpec()])
+      .then((results) => {
+        const failed = results.find((result) => result.status === 'rejected');
+        if (failed) throw failed.reason;
+      }).finally(() => this.cancellingPlans.delete(plan.id));
+    this.cancellingPlans.set(plan.id, work);
+    return work;
+  }
+
+  // A merge on GitHub stops a Run, which would only push to a merged branch. An
+  // outstanding Review is left to finish: its verdict is recorded and the Ticket stays Merged.
+  private observeExternalMerge(ticket: StoredTicket): Promise<void> {
+    if (this.deps.store.getTicket(ticket.id)!.state === 'running') this.activeWork.get(ticket.id)?.controller.abort('merged');
+    return this.merged(ticket);
+  }
+
+  private async cleanCancelledTicket(ticket: StoredTicket, repo: TargetRepo, settled?: Promise<void>): Promise<void> {
+    await settled?.catch(() => undefined);
+    if (keepsFolders(ticket)) return;
+    await this.withRepoLock(repo.owner, repo.name, async () => {
+      if (!this.deps.store.getTargetRepo(repo.id)) return;
+      await new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name).removeTicket(ticket.issueNumber);
+    });
+  }
+
   // Applies one read of a Target Repo from GitHub to its Tickets. Matched by
   // repo and issue number together: Target Repos can share issue numbers.
-  reconcile(repoId: number, snapshot: RepoSnapshot, read: number): boolean {
+  async reconcile(repoId: number, snapshot: RepoSnapshot, read: number): Promise<boolean> {
     const { store } = this.deps;
     const repo = store.getTargetRepo(repoId);
     if (!repo || store.isTargetRepoRemoving(repoId)) return true;
+    this.reconciliationNeeded.delete(repo.id);
+    const cancellations = [];
+    for (const plan of store.listPlans()) {
+      const specRef = plan.publishedIssues[0];
+      if (plan.repoId !== repoId || plan.approvedPlanId === undefined || !specRef) continue;
+      const spec = snapshot.issues.find((issue) => issue.number === specRef.number);
+      if (plan.status === 'cancelled' || spec?.state === 'closed') {
+        cancellations.push(this.cancelPublishedPlan(plan, repo, snapshot));
+      } else if (spec?.state === 'open') {
+        cancellations.push(this.closeCompletedSpec(plan));
+      }
+    }
     let fullyReconciled = true;
     for (const ticket of store.listTickets().filter((t) => t.repoId === repoId)) {
+      if (ticket.state === 'cancelled') {
+        cancellations.push(this.stopCancelledTicket(ticket, repo));
+        continue;
+      }
       if (ticket.state === 'merged') continue;
+      if (ticket.cancellation) {
+        cancellations.push(this.cancelTicket(ticket, repo, snapshot, ticket.cancellation.reason));
+        continue;
+      }
       const pr = ticket.state === 'taken-over'
-        ? snapshot.pullRequests.find((p) => p.head === ticket.branch && p.base === repo.defaultBranch)
+        ? this.snapshotPull(ticket, repo, snapshot)
         : snapshot.pullRequests.find((p) => p.number === ticket.prNumber);
       if (ticket.state === 'taken-over' && pr && pr.number !== ticket.prNumber) {
         store.updateTicket(ticket.id, { prNumber: pr.number });
         this.emit(ticket.id);
       }
-      if (pr?.state === 'merged') {
-        if (ticket.state === 'running') this.activeWork.get(ticket.id)?.controller.abort('merged');
-        this.track(this.merged(ticket));
+      const issue = snapshot.issues.find((i) => i.number === ticket.issueNumber);
+      if (pr?.state === 'merged' || (issue?.state === 'closed' && !pr &&
+        this.snapshotPull(ticket, repo, snapshot)?.state === 'merged')) {
+        this.track(this.observeExternalMerge(ticket));
+        continue;
+      }
+      if (issue?.state === 'closed') {
+        cancellations.push(this.cancelTicket(ticket, repo, snapshot, 'issue'));
         continue;
       }
       if (read < (this.labelObservations.get(ticket.id) ?? 0)) {
@@ -555,7 +800,6 @@ export class Engine {
         this.track(this.observePullState(ticket, 'closed'));
         continue;
       }
-      const issue = snapshot.issues.find((i) => i.number === ticket.issueNumber);
       if (!issue) continue;
       const updated = this.recordLabels(ticket, issue.labels, read);
       const pending = this.pendingMerges.get(ticket.id);
@@ -564,6 +808,12 @@ export class Engine {
       }
     }
     this.schedule();
+    const results = await Promise.allSettled(cancellations);
+    const failed = results.find((result) => result.status === 'rejected');
+    if (failed) {
+      this.reconciliationNeeded.add(repo.id);
+      throw failed.reason;
+    }
     return fullyReconciled;
   }
 
@@ -596,74 +846,82 @@ export class Engine {
     const { labels } = await untilAborted(github.getIssue(repo.owner, repo.name, ticket.issueNumber), signal);
     const current = store.getTicket(id)!;
     // Compare when reads started so an older response cannot overwrite newer labels.
-    if (current.state === 'merged' || read < (this.labelObservations.get(id) ?? 0)) return current;
+    if (frozen(current) || read < (this.labelObservations.get(id) ?? 0)) return current;
     return this.recordLabels(current, labels, read);
   }
 
   // Auto-merges a Ticket every Agent called Two-way only when a fresh label read and
   // the stored door both say two-way. Both one-way: the merge Checkpoint. Any
   // disagreement needs a newer snapshot before taking another fresh reading.
-  private async decideMerge(id: number, prNumber: number, head: string): Promise<void> {
-    if (this.decidingMerge.has(id)) return;
-    this.decidingMerge.add(id);
-    try {
-      const { store, github } = this.deps;
-      const ticket = store.getTicket(id)!;
-      const repo = store.getTargetRepo(ticket.repoId)!;
-      // CI may have changed while an approved Ticket waited at the Checkpoint.
-      const canMerge = (current: StoredTicket) =>
-        (current.state === 'reviewing' || current.state === 'awaiting-merge') &&
-        current.prNumber === prNumber && current.publishedHead === head &&
-        !this.stopping.signal.aborted && !this.activeWork.get(id)?.controller.signal.aborted;
-      if (!canMerge(ticket)) return;
-      if (ticket.state === 'awaiting-merge') {
-        const checks = await github.getChecks(repo.owner, repo.name, head);
-        if (checks !== 'success') return;
-      }
-      const pr = await github.getPullRequest(repo.owner, repo.name, prNumber);
-      const current = store.getTicket(id)!;
-      if (!canMerge(current)) return;
-      await this.observePullState(current, pr.state);
-      while (canMerge(store.getTicket(id)!)) {
-        const read = this.beginLabelRead();
-        const { labels } = await github.getIssue(repo.owner, repo.name, ticket.issueNumber);
-        const stored = store.getTicket(id)!;
-        if (!canMerge(stored)) return;
-        const latest = this.labelObservations.get(id) ?? 0;
-        if (read > latest) this.recordLabels(stored, labels, read);
-        // With no door label, the planned door stands.
-        const fresh = doorFromLabels(labels) ?? stored.door;
-        if (stored.door === 'one-way' && (fresh === 'one-way' || latest > read)) {
-          this.pendingMerges.set(id, { prNumber, head, read });
-          if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
-          return;
-        }
-        if (fresh !== stored.door) {
-          // A changed poll already reconciled newer labels during this read. Its
-          // decision could not run while this one held the per-Ticket guard.
-          if (latest > read) continue;
-          this.pendingMerges.set(id, { prNumber, head, read });
-          return;
-        }
+  private decideMerge(id: number, prNumber: number, head: string): Promise<void> {
+    if (this.decidingMerge.has(id)) return Promise.resolve();
+    const decision = this.decideMergeNow(id, prNumber, head).finally(() => this.decidingMerge.delete(id));
+    this.decidingMerge.set(id, decision);
+    return decision;
+  }
+
+  private async decideMergeNow(id: number, prNumber: number, head: string): Promise<void> {
+    const { store, github } = this.deps;
+    const ticket = store.getTicket(id)!;
+    const repo = store.getTargetRepo(ticket.repoId)!;
+    // CI may have changed while an approved Ticket waited at the Checkpoint.
+    const canMerge = (current: StoredTicket) =>
+      (current.state === 'reviewing' || current.state === 'awaiting-merge') &&
+      current.prNumber === prNumber && current.publishedHead === head &&
+      !this.cancelling.has(id) && !this.stopping.signal.aborted && !this.activeWork.get(id)?.controller.signal.aborted;
+    if (!canMerge(ticket)) return;
+    if (ticket.state === 'awaiting-merge') {
+      const checks = await github.getChecks(repo.owner, repo.name, head);
+      if (checks !== 'success') return;
+    }
+    const pr = await github.getPullRequest(repo.owner, repo.name, prNumber);
+    const current = store.getTicket(id)!;
+    if (!canMerge(current)) return;
+    await this.observePullState(current, pr.state);
+    while (canMerge(store.getTicket(id)!)) {
+      const read = this.beginLabelRead();
+      const { labels, state: issueState } = await github.getIssue(repo.owner, repo.name, ticket.issueNumber);
+      const stored = store.getTicket(id)!;
+      if (!canMerge(stored)) return;
+      // A closed Ticket issue never merges. It goes to the Checkpoint; the next poll
+      // tells a cancellation from an issue closed by the PR merging elsewhere.
+      if (issueState === 'closed') {
         this.pendingMerges.delete(id);
-        if (!store.repoSettings(repo.id).autoMerge) {
-          if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
-          return;
-        }
-        try {
-          await github.mergePullRequest(repo.owner, repo.name, prNumber, 'squash', head);
-        } catch (error) {
-          if (!(error instanceof PullRequestHeadChanged)) throw error;
-          if (canMerge(store.getTicket(id)!)) {
-            this.handBack(id, 'The pull request changed on GitHub after the Run published its commits.');
-          }
-          return;
-        }
-        await this.merged(stored);
+        if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
         return;
       }
-    } finally {
-      this.decidingMerge.delete(id);
+      const latest = this.labelObservations.get(id) ?? 0;
+      if (read > latest) this.recordLabels(stored, labels, read);
+      // With no door label, the planned door stands.
+      const fresh = doorFromLabels(labels) ?? stored.door;
+      if (stored.door === 'one-way' && (fresh === 'one-way' || latest > read)) {
+        this.pendingMerges.set(id, { prNumber, head, read });
+        if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
+        return;
+      }
+      if (fresh !== stored.door) {
+        // A changed poll already reconciled newer labels during this read. Its
+        // decision could not run while this one held the per-Ticket guard.
+        if (latest > read) continue;
+        this.pendingMerges.set(id, { prNumber, head, read });
+        return;
+      }
+      this.pendingMerges.delete(id);
+      if (!store.repoSettings(repo.id).autoMerge) {
+        if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
+        return;
+      }
+      try {
+        await github.mergePullRequest(repo.owner, repo.name, prNumber, 'squash', head);
+      } catch (error) {
+        if (!(error instanceof PullRequestHeadChanged)) throw error;
+        if (canMerge(store.getTicket(id)!)) {
+          this.handBack(id, 'The pull request changed on GitHub after the Run published its commits.');
+        }
+        return;
+      }
+      await this.merged(stored);
+      return;
     }
   }
 
@@ -733,6 +991,25 @@ export class Engine {
   start(initialQuota?: Extract<RunEvent, { type: 'rate-limit' }>): void {
     const { store, clock } = this.deps;
     store.recoverInterruptedRuns(clock.now());
+    for (const ticket of store.listTickets()) {
+      const repo = store.getTargetRepo(ticket.repoId);
+      if (!repo || store.isTargetRepoRemoving(repo.id)) continue;
+      if (ticket.state === 'cancelled') this.track(this.stopCancelledTicket(ticket, repo));
+      else if (ticket.cancellation && ticket.state !== 'merged') {
+        // With no saved PR number, a PR may have been created as the server stopped:
+        // leave it to the first poll, whose snapshot can find it by branch.
+        if (ticket.prNumber === null) {
+          this.reconciliationNeeded.add(repo.id);
+          continue;
+        }
+        // Resume a cancellation that started; the PR number it needs was saved first.
+        const resumed = this.cancelTicket(ticket, repo, { issues: [], pullRequests: [] }, ticket.cancellation.reason);
+        this.track(resumed.catch((error) => {
+          this.reconciliationNeeded.add(repo.id);
+          this.deps.log('Could not finish cancelling a Ticket', error);
+        }));
+      }
+    }
     if (initialQuota) this.recordAccountQuota(initialQuota);
     this.quota.start();
     for (const ticket of store.reviewingTickets()) {
@@ -791,8 +1068,8 @@ export class Engine {
   }
 
   private setState(id: number, state: TicketState): void {
-    // A Ticket merged on GitHub stays Merged, whatever its in-flight work does next.
-    if (this.deps.store.getTicket(id)!.state === 'merged') return;
+    // In-flight work cannot reopen a terminal Ticket.
+    if (frozen(this.deps.store.getTicket(id)!)) return;
     this.deps.store.updateTicket(id, { state });
     this.emit(id);
   }
@@ -838,7 +1115,8 @@ export class Engine {
   }
 
   private async resolveStop(ticket: StoredTicket, signal: AbortSignal): Promise<void> {
-    if (this.deps.store.getTicket(ticket.id)!.state === 'merged') return;
+    // A cancellation decides the outcome itself.
+    if (signal.reason === 'cancelled' || frozen(this.deps.store.getTicket(ticket.id)!)) return;
     if (signal.reason === 'merged') {
       await this.merged(ticket);
     } else {
@@ -955,7 +1233,7 @@ export class Engine {
   // Ticket's blockers from GitHub, the same evidence registration uses.
   private async merged(ticket: StoredTicket): Promise<void> {
     const { store, github, clock } = this.deps;
-    if (store.getTicket(ticket.id)!.state === 'merged') return;
+    if (terminal(store.getTicket(ticket.id)!.state)) return;
     this.pendingMerges.delete(ticket.id);
     this.labelObservations.delete(ticket.id);
     store.finishTicket(ticket.id, 'merged', clock.now());
@@ -976,6 +1254,26 @@ export class Engine {
       }
     }
     this.schedule();
+    const plan = store.planForTicket(ticket.id);
+    if (plan) {
+      try {
+        await this.closeCompletedSpec(plan);
+      } catch (error) {
+        this.reconciliationNeeded.add(ticket.repoId);
+        this.deps.log('Could not close the completed Spec', error);
+      }
+    }
+  }
+
+  private async closeCompletedSpec(plan: StoredPlan): Promise<void> {
+    const { store, github } = this.deps;
+    const spec = plan.publishedIssues[0];
+    if (!spec || plan.approvedPlanId === undefined || plan.status !== 'approved') return;
+    const tickets = store.listTicketsOfPlan(plan.approvedPlanId);
+    if (tickets.length === 0 || tickets.some((t) => t.state !== 'merged')) return;
+    if ((await github.getIssue(spec.owner, spec.name, spec.number)).state === 'open') {
+      await github.closeIssue(spec.owner, spec.name, spec.number);
+    }
   }
 
   // Both merge and housekeeping use the registration lock. An old Ticket can
@@ -1020,7 +1318,7 @@ export class Engine {
       await this.resolveStop(ticket, signal);
       return;
     }
-    if (store.getTicket(id)!.state === 'merged') return;
+    if (frozen(store.getTicket(id)!)) return;
     switch (end.kind) {
       case 'stopped':
         return; // startup records the interruption and redoes the Run
@@ -1061,7 +1359,7 @@ export class Engine {
   }
 
   private handBack(id: number, reason: string): void {
-    if (this.deps.store.getTicket(id)!.state === 'merged') return;
+    if (frozen(this.deps.store.getTicket(id)!)) return;
     this.pendingMerges.delete(id);
     this.deps.store.transaction(() => this.deps.store.updateTicket(id, { state: 'handback', handbackReason: reason, fixUp: null }));
     this.emit(id);
@@ -1070,7 +1368,7 @@ export class Engine {
   // Exactly one Model Tier up per failure. At the top of the Ladder: Handback.
   private escalate(id: number, outcome: RunOutcomeKind, reason: string): void {
     const ticket = this.deps.store.getTicket(id)!;
-    if (ticket.state === 'merged') return;
+    if (frozen(ticket)) return;
     const next = nextTier(this.routingLadder(), ticket.tier, this.deps.agentRunner.agents);
     if (!next) {
       const handbackReason = `Failed at ${tierLabel(ticket.tier)}, the most capable Model Tier on the Ladder (${outcome}): ${reason}`;
@@ -1156,7 +1454,7 @@ export class Engine {
           ticket = store.getTicket(id)!;
         }
       }
-      if (store.getTicket(id)!.state === 'merged') return { kind: 'not-a-failure' };
+      if (frozen(store.getTicket(id)!)) return { kind: 'not-a-failure' };
       const instructions = fixUp
         ? `${runInstructions(ticket, null)}\n\n## Review feedback\n\n${fixUp.findings}\n\nAddress these findings on the current branch and commit the fix.`
         : runInstructions(ticket, store.lastFailureNote(id));
@@ -1182,7 +1480,8 @@ export class Engine {
     };
     const stopped = (): RunEnd => {
       if (workSignal.aborted) {
-        const reason = workSignal.reason === 'user' ? RUN_STOPPED
+        const reason = workSignal.reason === 'cancelled' ? 'The Ticket was cancelled.'
+          : workSignal.reason === 'user' ? RUN_STOPPED
           : workSignal.reason === 'closed' ? PR_CLOSED : 'The pull request was merged on GitHub.';
         store.endRun(runId, clock.now(), workSignal.reason === 'user' ? 'stopped' : 'interrupted', reason);
         this.emit(id);
@@ -1205,6 +1504,7 @@ export class Engine {
     }
 
     const fail = (outcome: RunOutcomeKind, reason: string, diagnostics: Diagnostics = {}): RunEnd => {
+      if (signal.aborted) return stopped();
       if (mergedOnGitHub()) return interruptedByMerge();
       store.endRun(runId, endedAt, outcome, reason, failureNote(ticket.tier, outcome, reason, diagnostics));
       this.emit(id);
@@ -1382,7 +1682,7 @@ export class Engine {
   }
 
   private awaitMerge(ticket: StoredTicket, title: string): void {
-    if (this.deps.store.getTicket(ticket.id)!.state === 'merged') return;
+    if (frozen(this.deps.store.getTicket(ticket.id)!)) return;
     this.deps.store.updateTicket(ticket.id, { state: 'awaiting-merge', fixUp: null });
     this.emit(ticket.id);
     if (this.deps.store.notificationSettings().mergeCheckpoint) {
@@ -1430,7 +1730,9 @@ export class Engine {
       // A server stop leaves the Review open: startup records the interruption and reviews again.
       if (signal.aborted) {
         if (workSignal.aborted && reviewId !== undefined) {
-          store.endReview(reviewId, clock.now(), 'unclear', 'Review interrupted by a pull request status change.');
+          const reason = workSignal.reason === 'cancelled' ? 'The Ticket was cancelled.'
+            : 'Review interrupted by a pull request status change.';
+          store.endReview(reviewId, clock.now(), 'unclear', reason);
           this.emit(id);
         }
         return;
@@ -1442,7 +1744,7 @@ export class Engine {
       const findings = review?.findings ?? (end.kind === 'crashed' ? end.message : `Review ended ${end.kind}`);
       store.endReview(reviewId, clock.now(), review?.verdict ?? 'unclear', findings);
       this.emit(id);
-      if (store.getTicket(id)!.state === 'merged') return;
+      if (frozen(store.getTicket(id)!)) return;
       if (end.kind === 'quota-hit') continue;
       if (!review || review.verdict === 'unclear') {
         broken++;
@@ -1576,4 +1878,17 @@ export class Engine {
     if (result !== undefined) return { kind: 'result', result, ...usage };
     return { kind: 'crashed', message: `${mode} ended without a result` };
   }
+}
+
+function terminal(state: TicketState): boolean {
+  return state === 'merged' || state === 'cancelled';
+}
+
+// Terminal, or being cancelled: in-flight work cannot move the Ticket on.
+function frozen(ticket: StoredTicket): boolean {
+  return terminal(ticket.state) || ticket.cancellation !== null;
+}
+
+function keepsFolders(ticket: StoredTicket): boolean {
+  return ticket.cancellation?.from === 'handback' || ticket.cancellation?.from === 'taken-over';
 }
