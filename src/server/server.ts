@@ -84,12 +84,15 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     log,
     stopPlannerWork: (repoId) => planner.stopTurnsOn(repoId),
     resumePausedPlans: () => planner.resumePaused(),
+    pausedPlanFor: (agent) => planner.pausedPlanFor(agent),
   });
   const planner = new Planner({
     store,
     github: deps.github,
-    nearQuotaLimit: (agent) => engine.nearQuotaLimit(agent),
+    nearQuotaLimit: (agent, owner) => engine.nearQuotaLimit(agent, owner),
     recordQuota: (event) => engine.recordQuota(event),
+    quotaTurnStarted: (agent, owner) => engine.quotaTurnStarted(agent, owner),
+    quotaTurnEnded: (agent, owner, outcome) => engine.quotaTurnEnded(agent, owner, outcome),
     ladder: () => engine.settings().ladder,
     approveDraft: (id, repoId, draft) => engine.approveDraft(id, repoId, draft),
     agentRunner: deps.agentRunner,
@@ -108,7 +111,7 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
       if (quotaStop.signal.aborted) return;
       cancelQuotaRefresh = clock.setTimer(60_000, () => {
         quotaRefresh = readAgentQuota(quotaStop.signal).then((reading) => {
-          if (reading && !quotaStop.signal.aborted) engine.recordQuota(reading);
+          if (reading && !quotaStop.signal.aborted) engine.recordAccountQuota(reading);
         }).catch(() => {}).finally(schedule);
       });
     };

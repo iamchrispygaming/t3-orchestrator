@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { RunRequest, Usage } from '../src/server/agent-runner.ts';
+import type { RunEvent, RunRequest, Usage } from '../src/server/agent-runner.ts';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { ModelTier, TicketState } from '../src/shared/api.ts';
 import { createApiClient, type ApiClient, type EventStream } from '../src/web/api.ts';
@@ -11,7 +11,7 @@ import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote } from './support/git.ts';
-import { untilTrue } from './support/idle.ts';
+import { untilIdle, untilTrue } from './support/idle.ts';
 
 // The default Ladder, least to most capable.
 const claudeHaiku: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
@@ -20,6 +20,7 @@ const claudeSonnet: ModelTier = { agent: 'claude', model: 'sonnet', effort: 'med
 const codexSolHigh: ModelTier = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' };
 
 const hours = (n: number) => n * 3_600_000;
+const minutes = (n: number) => n * 60_000;
 
 describe('usage, Cost and quota', () => {
   let root: string;
@@ -40,6 +41,9 @@ describe('usage, Cost and quota', () => {
   // The usage each Run and Review reports, by issue number.
   let runUsage: Map<number, Usage>;
   let reviewUsage: Map<number, Usage>;
+  // The account quota refresh's reading (every minute), when a test turns it on.
+  type AccountReading = Extract<RunEvent, { type: 'rate-limit' }> | undefined;
+  let accountQuota: (() => AccountReading | Promise<AccountReading>) | undefined;
 
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), 't3o-test-'));
@@ -57,6 +61,7 @@ describe('usage, Cost and quota', () => {
     started = [];
     runUsage = new Map();
     reviewUsage = new Map();
+    accountQuota = undefined;
 
     agent.otherwise('run', (req: RunRequest) => {
       const issue = Number(basename(req.cwd));
@@ -87,6 +92,7 @@ describe('usage, Cost and quota', () => {
       clock,
       notifier: new FakeNotifier(),
       log: () => {},
+      ...(accountQuota && { readAgentQuota: async () => accountQuota!() }),
     });
     api = createApiClient((path, init) => Promise.resolve(server.app.request(path, init)));
     events = await api.events();
@@ -232,6 +238,256 @@ describe('usage, Cost and quota', () => {
       [claudeHaiku, 'quota-hit'],
       [claudeHaiku, 'done'],
     ]);
+  });
+
+  it('backs a Run off at least 5 minutes, doubling, when its quota rejection reports a past reset', async () => {
+    const repo = await addRepo();
+    const past = () => [rateLimit('claude', 'rejected', new Date(clock.now().getTime() - minutes(1)))];
+    runEvents.set(1, [past(), past(), past()]); // the fourth Run succeeds
+    const paused = next(1, 'paused');
+    const { ticket, merged } = await register(repo.id, 1);
+    await paused;
+    expect(started).toHaveLength(1);
+
+    for (const window of [5, 10]) {
+      const runs = started.length;
+      clock.advance(minutes(window) - 1);
+      await untilIdle();
+      expect((await api.getTicket(ticket.id)).state).toBe('paused');
+      expect(started).toHaveLength(runs);
+      const pausedAgain = next(1, 'paused');
+      clock.advance(1);
+      await pausedAgain;
+      expect(started).toHaveLength(runs + 1);
+    }
+    clock.advance(minutes(20));
+    await merged;
+    expect((await api.getTicket(ticket.id)).runs.map((r) => r.outcome)).toEqual(['quota-hit', 'quota-hit', 'quota-hit', 'done']);
+  });
+
+  it("keeps a rejection's backoff when the account quota refresh reports quota allowed mid-backoff", async () => {
+    // Codex rejects the Run (no reset time) while its account refresh keeps saying `allowed`.
+    runEvents.set(1, [[rateLimit('codex', 'rejected')]]);
+    await stop();
+    accountQuota = () => ({ type: 'rate-limit', agent: 'codex', status: 'allowed', utilization: 0.1 });
+    await start();
+    const repo = await addRepo();
+    const paused = next(1, 'paused');
+    const { ticket, merged } = await register(repo.id, 1, codexSolLow);
+    await paused;
+
+    for (let minute = 1; minute < 5; minute++) {
+      clock.advance(minutes(1)); // a refresh lands each minute
+      await untilIdle();
+      expect((await api.getTicket(ticket.id)).state).toBe('paused');
+      expect(started).toHaveLength(1);
+    }
+    const running = next(1, 'running');
+    clock.advance(minutes(1));
+    await running;
+    await merged;
+    expect(started).toEqual([[1, codexSolLow], [1, codexSolLow]]);
+  });
+
+  it('gives the Agent one try per backoff window while a stale account refresh keeps reporting rejected', async () => {
+    // Every Run is rejected for real with a reset already past, twice, then succeeds; the
+    // account refresh reports a full window whose reset is long past, every minute.
+    const past = () => [rateLimit('codex', 'rejected', new Date(clock.now().getTime() - minutes(1)))];
+    runEvents.set(1, [past(), past()]);
+    await stop();
+    const stale = new Date(clock.now().getTime() - hours(1)).toISOString();
+    accountQuota = () => ({ type: 'rate-limit', agent: 'codex', status: 'rejected', resetsAt: stale, utilization: 1 });
+    await start();
+    const repo = await addRepo();
+    const paused = next(1, 'paused');
+    const { ticket, merged } = await register(repo.id, 1, codexSolLow);
+    await paused;
+
+    for (const window of [5, 10]) {
+      const runs = started.length;
+      for (let minute = 1; minute < window; minute++) {
+        clock.advance(minutes(1)); // a stale refresh lands each minute
+        await untilIdle();
+      }
+      await untilIdle();
+      expect((await api.getTicket(ticket.id)).state).toBe('paused');
+      expect(started).toHaveLength(runs);
+      const rejected = next(1, 'paused');
+      clock.advance(minutes(1));
+      await until(async () => started.length > runs);
+      expect(started).toHaveLength(runs + 1);
+      if (window === 5) await rejected;
+    }
+    await merged;
+    expect((await api.getTicket(ticket.id)).runs.map((r) => r.outcome)).toEqual(['quota-hit', 'quota-hit', 'done']);
+  });
+
+  // A Codex Ticket whose Run is rejected (reset already past) at minute 0, so its backoff
+  // ends at minute 5; the account refresh says `allowed` each minute. The refresh that
+  // starts at minute 4 finishes `late` after the deadline, before the due wake timer runs,
+  // with `reading`. Returns once that refresh has been recorded.
+  async function refreshLandsAfterDeadline(reading: AccountReading, late: number) {
+    runEvents.set(1, [[rateLimit('codex', 'rejected', new Date(clock.now().getTime() - minutes(1)))]]);
+    let finishRefresh: (() => void) | undefined;
+    const allowed: AccountReading = { type: 'rate-limit', agent: 'codex', status: 'allowed', utilization: 0.1 };
+    await stop();
+    accountQuota = () => {
+      if (clock.now().getTime() < Date.parse('2026-01-01T09:04:00.000Z')) return allowed;
+      return new Promise<AccountReading>((resolve) => (finishRefresh = () => resolve(reading)));
+    };
+    await start();
+    const repo = await addRepo();
+    const paused = next(1, 'paused');
+    const { ticket, merged } = await register(repo.id, 1, codexSolLow);
+    await paused;
+    clock.advance(minutes(4)); // refreshes at minutes 1 to 3 finish; the one at minute 4 hangs
+    await until(async () => finishRefresh !== undefined);
+    clock.lag(minutes(1) + late); // the backoff's wake timer is now due but has not run
+    accountQuota = () => allowed;
+    finishRefresh!();
+    await untilIdle();
+    return { ticket, merged };
+  }
+
+  it('resumes a Paused Ticket when an account refresh lands at its deadline before the wake timer runs', async () => {
+    const { ticket, merged } = await refreshLandsAfterDeadline({ type: 'rate-limit', agent: 'codex', status: 'allowed', utilization: 0.1 }, 0);
+    await until(async () => started.length === 2);
+    clock.advance(0);
+    await merged;
+    expect((await api.getTicket(ticket.id)).runs.map((r) => r.outcome)).toEqual(['quota-hit', 'done']);
+  });
+
+  it.each([
+    ['allowed', 0, 'allowed'],
+    ['allowed', 30_000, 'allowed'],
+    ['a stale rejected', 0, 'rejected'],
+    ['a stale rejected', 30_000, 'rejected'],
+  ] as const)('never leaves work Paused more than one refresh past its hold (%s refresh, %i ms late)', async (_name, late, status) => {
+    const stale = status === 'rejected' ? { resetsAt: '2026-01-01T08:00:00.000Z', utilization: 1 } : { utilization: 0.1 };
+    const { merged } = await refreshLandsAfterDeadline({ type: 'rate-limit', agent: 'codex', status, ...stale }, late);
+    // Fire whatever is due, then at most one refresh interval more.
+    for (let s = 0; s <= 60 && started.length < 2; s += 5) {
+      clock.advance(s === 0 ? 0 : 5_000);
+      await untilIdle();
+    }
+    await until(async () => started.length === 2);
+    expect(clock.now().getTime() - Date.parse('2026-01-01T09:05:00.000Z')).toBeLessThanOrEqual(late + 60_000);
+    await merged;
+  });
+
+  it.each(['succeeds', 'is rejected'] as const)(
+    'sends one probe when a backoff ends, and the rest wait for its outcome (the probe %s)',
+    async (outcome) => {
+      const repo = await addRepo();
+      const past = () => [rateLimit('claude', 'rejected', new Date(clock.now().getTime() - minutes(1)))];
+      // Once `gated`, every Agent call waits for the test to release it, with `outcome`.
+      let gated = false;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const calls: string[] = [];
+      let runs = 0;
+      agent.otherwise('run', async (req) => {
+        calls.push('run');
+        if (runs++ === 0) return streaming(past());
+        if (gated) await gate;
+        if (outcome === 'is rejected') return streaming(past());
+        commitFile(req.cwd, 'issue-1.txt', 'done\n', 'Work issue 1');
+        return done();
+      });
+      agent.otherwise('plan', async (req) => {
+        calls.push(req.instructions.includes('Idea A.') ? 'plan A' : 'plan B');
+        if (gated) await gate;
+        if (outcome === 'is rejected') return streaming(past(), undefined, 'usage limit');
+        return round([{ question: 'Which format?', recommended: 'Plain text.' }]);
+      });
+
+      // A Ticket's Run is rejected (reset already past): Claude backs off until minute 5,
+      // and two Plans started meanwhile wait Paused with it.
+      const paused = next(1, 'paused');
+      const { ticket } = await register(repo.id, 1);
+      await paused;
+      const planA = await api.startPlan({ repoId: repo.id, idea: 'Idea A.' });
+      const planB = await api.startPlan({ repoId: repo.id, idea: 'Idea B.' });
+      await until(async () => (await api.getPlan(planA.id)).status === 'paused' && (await api.getPlan(planB.id)).status === 'paused');
+      expect(calls).toEqual(['run']);
+
+      gated = true;
+      await clock.advance(minutes(5));
+      await until(async () => calls.length === 2);
+      await untilIdle();
+      expect(calls).toHaveLength(2);
+
+      if (outcome === 'succeeds') {
+        gated = false;
+        release();
+        await until(async () => calls.length === 4);
+        expect(calls.slice(1).sort()).toEqual(['plan A', 'plan B', 'run']);
+        await until(async () => (await api.getTicket(ticket.id)).state === 'merged');
+        await until(async () => (await api.getPlan(planA.id)).status === 'asking' && (await api.getPlan(planB.id)).status === 'asking');
+      } else {
+        release();
+        await until(async () => (await api.getPlan(planA.id)).status === 'paused' && (await api.getPlan(planB.id)).status === 'paused'
+          && (await api.getTicket(ticket.id)).state === 'paused');
+        await clock.advance(minutes(10) - 1); // the next step, counted from the probe's rejection
+        await untilIdle();
+        expect(calls).toHaveLength(2);
+      }
+    },
+  );
+
+  it("probes the Agent a Paused Ticket is waiting on, even when that isn't its stored tier's Agent", async () => {
+    const repo = await addRepo();
+    // A Planner turn reports Claude near its limit for hours and a Codex rejection (reset
+    // already past), then answers: Codex backs off until minute 5 with nobody of its own waiting.
+    agent.otherwise('plan', () => streaming(
+      [rateLimit('claude', 'near-limit', inFuture(hours(3))), rateLimit('codex', 'rejected', new Date(clock.now().getTime() - minutes(1)))],
+      round([{ question: 'Which format?', recommended: 'Plain text.' }]),
+    ));
+    const plan = await api.startPlan({ repoId: repo.id, idea: 'Add a greeting.' });
+    await until(async () => (await api.getPlan(plan.id)).status === 'asking');
+
+    // A Claude Ticket moves to Codex's next tier, which is held: Paused, waiting on Codex.
+    const paused = next(1, 'paused');
+    const { ticket } = await register(repo.id, 1, claudeHaiku);
+    await paused;
+    expect((await api.getTicket(ticket.id)).tier).toEqual(claudeHaiku);
+    expect(started).toEqual([]);
+
+    // Codex's backoff ends; the Ticket is its probe and runs there within one window.
+    await clock.advance(minutes(5));
+    for (let s = 0; s < 60 && started.length === 0; s += 5) {
+      await untilIdle();
+      await clock.advance(5_000);
+    }
+    await until(async () => started.length === 1);
+    expect(started).toEqual([[1, codexSolLow]]);
+  });
+
+  it('holds a Review its quota rejected for at least 5 minutes, doubling, when the reset is already past', async () => {
+    const repo = await addRepo();
+    const reviewer = codexSolLow.agent;
+    const rejected = () => streaming([rateLimit(reviewer, 'rejected', new Date(clock.now().getTime() - minutes(1)))]);
+    agent.script('review', rejected).script('review', rejected); // the third Review approves
+    const reviews = () => agent.calls.filter((call) => call.mode === 'review').length;
+    const { ticket, merged } = await register(repo.id, 1);
+    // Every Review so far has ended (its rejection recorded), and there are `n` of them.
+    const ended = async (n: number) => {
+      const recorded = (await api.getTicket(ticket.id)).reviews;
+      return recorded.length === n && recorded.every((review) => review.endedAt);
+    };
+        await until(() => ended(1));
+
+    for (const window of [5, 10]) {
+      const calls = reviews();
+      clock.advance(minutes(window) - 1);
+      await untilIdle();
+      expect(reviews()).toBe(calls);
+      clock.advance(1);
+      await until(() => ended(calls + 1));
+      expect(reviews()).toBe(calls + 1);
+    }
+    await merged;
+    expect((await api.getTicket(ticket.id)).reviews.map((r) => r.verdict)).toEqual(['unclear', 'unclear', 'approve']);
   });
 
   it('keeps measured Cost out of Plan responses even when the Planner echoes its prompt', async () => {

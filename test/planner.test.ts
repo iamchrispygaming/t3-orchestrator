@@ -9,7 +9,7 @@ import { drafted, FakeAgentRunner, hang, rateLimit, round, streaming } from './s
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { commitFile, createBareRemote, git } from './support/git.ts';
-import { untilTrue } from './support/idle.ts';
+import { untilIdle, untilTrue } from './support/idle.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
 const opusHigh = { agent: 'claude', model: 'opus', effort: 'high' } as const;
@@ -110,11 +110,98 @@ describe('the Planner interview', () => {
       expect((await settled(events, plan.id)).status).toBe('asking');
       await api.replyToPlan(plan.id, { text: 'Use Markdown.' });
       expect((await settled(events, plan.id)).status).toBe('paused');
-      clock.advance(60_000);
+      clock.advance(5 * 60_000); // a reset a minute away still waits the minimum backoff
       expect((await settled(events, plan.id)).status).toBe('drafted');
       expect(agent.calls.at(-1)).toMatchObject({
         mode: 'plan', tier: opusHigh, resumeSessionId: 'planner-1', instructions: expect.stringContaining('Use Markdown.'),
       });
+    } finally {
+      await events.close();
+    }
+  });
+
+  it('backs off at least 5 minutes, doubling to an hour, when quota rejections report a past reset', async () => {
+    const minutes = (n: number) => n * 60_000;
+    // Every call is rejected with a reset time already in the past, until the script says otherwise.
+    let succeed = false;
+    agent.otherwise('plan', () =>
+      succeed
+        ? round([{ question: 'Which format?', recommended: 'Plain text.' }], { sessionId: 'planner-1' })
+        : streaming([rateLimit('claude', 'rejected', new Date(clock.now().getTime() - minutes(1)))], undefined, 'usage limit'),
+    );
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    try {
+      const plan = await api.startPlan({ repoId: repo.id, idea: 'Add greetings.' });
+      // Waits out all but the last millisecond of a window: the Plan stays Paused with
+      // no new call. The last millisecond releases exactly one call, rejected again.
+      const oneCallPer = async (window: number) => {
+        const calls = agent.calls.length;
+        clock.advance(window - 1);
+        await untilIdle();
+        expect((await api.getPlan(plan.id)).status).toBe('paused');
+        expect(agent.calls).toHaveLength(calls);
+        clock.advance(1);
+        expect((await settled(events, plan.id)).status).toBe('paused');
+        expect(agent.calls).toHaveLength(calls + 1);
+      };
+      expect((await settled(events, plan.id)).status).toBe('paused');
+      expect(agent.calls).toHaveLength(1);
+      for (const window of [5, 10, 20, 40, 60, 60]) await oneCallPer(minutes(window));
+
+      // A successful turn resets the backoff to its minimum.
+      succeed = true;
+      clock.advance(minutes(60));
+      expect((await settled(events, plan.id)).status).toBe('asking');
+      succeed = false;
+      await api.replyToPlan(plan.id, { text: 'Markdown.' });
+      expect((await settled(events, plan.id)).status).toBe('paused');
+      await oneCallPer(minutes(5));
+    } finally {
+      await events.close();
+    }
+  });
+
+  it('holds at least the minimum again after a rejection a moment before the current backoff ends', async () => {
+    const minutes = (n: number) => n * 60_000;
+    const until = (condition: () => Promise<boolean>) => untilTrue(condition);
+    const rejected = () => streaming([rateLimit('claude', 'rejected', new Date(clock.now().getTime() - minutes(1)))], undefined, 'usage limit');
+    // Plan A's turn is rejected at once; Plan B's turn is already running and is
+    // rejected only when the test releases it, just before A's backoff ends.
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((resolve) => (releaseB = resolve));
+    agent.otherwise('plan', async (req) => {
+      if (req.instructions.includes('Idea B.')) await gateB;
+      return rejected();
+    });
+    const api = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const events = await api.events();
+    try {
+      const planB = await api.startPlan({ repoId: repo.id, idea: 'Idea B.' });
+      await until(async () => agent.calls.length === 1);
+      const planA = await api.startPlan({ repoId: repo.id, idea: 'Idea A.' });
+      expect((await settled(events, planA.id)).status).toBe('paused');
+
+      clock.advance(minutes(5) - 1);
+      releaseB();
+      expect((await settled(events, planB.id)).status).toBe('paused');
+      expect(agent.calls).toHaveLength(2);
+
+      // B's rejection holds the Agent 5 more minutes from the moment it came.
+      clock.advance(1);
+      await untilIdle();
+      clock.advance(minutes(5) - 2);
+      await untilIdle();
+      expect(agent.calls).toHaveLength(2);
+      expect((await api.getPlan(planA.id)).status).toBe('paused');
+      clock.advance(1);
+      // One call when the hold ends; its rejection holds the other Plan again before it calls.
+      await until(async () => agent.calls.length === 3);
+      await until(async () => (await api.getPlan(planA.id)).status === 'paused' && (await api.getPlan(planB.id)).status === 'paused');
+      await untilIdle();
+      expect(agent.calls).toHaveLength(3);
     } finally {
       await events.close();
     }

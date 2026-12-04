@@ -40,6 +40,12 @@ export class FakeClock implements Clock {
     return new Promise((resolve) => this.waiters.add({ within: ms, resolve }));
   }
 
+  // Moves time without firing the timers it passes, as when the event loop runs a due
+  // timer late and other work (a finished refresh) gets in first. The next advance fires them.
+  lag(ms: number): void {
+    this.current += ms;
+  }
+
   // Fires synchronously; the promise settles once whatever the fired timers returned
   // has (a timer that starts async work, like a cleanup, can return its promise).
   advance(ms: number): Promise<void> {

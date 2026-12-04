@@ -162,6 +162,9 @@ const migrations: string[] = [
        )
      )
      WHERE state = 'merged';`,
+  // A rejection's minimum backoff: the consecutive rejections and when the hold ends.
+  `ALTER TABLE quota_readings ADD COLUMN rejection_streak INTEGER;
+   ALTER TABLE quota_readings ADD COLUMN backoff_until TEXT;`,
 ];
 
 // Run outcomes that are not failures: the next Run's instructions skip past them
@@ -652,17 +655,23 @@ export class Store {
       ...(row.resets_at == null ? {} : { resetsAt: String(row.resets_at) }),
       ...(row.utilization == null ? {} : { utilization: Number(row.utilization) }),
       seenAt: String(row.seen_at),
+      ...(row.backoff_until == null ? {} : { backoff: { streak: Number(row.rejection_streak), until: String(row.backoff_until) } }),
     };
   }
 
   setQuotaReading(agent: Agent, reading: QuotaReading): void {
     this.db
       .prepare(
-        `INSERT INTO quota_readings (agent, status, resets_at, utilization, seen_at) VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO quota_readings (agent, status, resets_at, utilization, seen_at, rejection_streak, backoff_until)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (agent) DO UPDATE SET status = excluded.status, resets_at = excluded.resets_at,
-           utilization = excluded.utilization, seen_at = excluded.seen_at`,
+           utilization = excluded.utilization, seen_at = excluded.seen_at,
+           rejection_streak = excluded.rejection_streak, backoff_until = excluded.backoff_until`,
       )
-      .run(agent, reading.status, reading.resetsAt ?? null, reading.utilization ?? null, reading.seenAt);
+      .run(
+        agent, reading.status, reading.resetsAt ?? null, reading.utilization ?? null, reading.seenAt,
+        reading.backoff?.streak ?? null, reading.backoff?.until ?? null,
+      );
   }
 
   listRuns(ticketId: number): RunRecord[] {
