@@ -166,6 +166,15 @@ const migrations: string[] = [
   `ALTER TABLE quota_readings ADD COLUMN rejection_streak INTEGER;
    ALTER TABLE quota_readings ADD COLUMN backoff_until TEXT;`,
   `ALTER TABLE tickets ADD COLUMN cancellation TEXT;`,
+  // Plan amendments: an amendment is its own Plan naming the approved Plan it amends;
+  // that Plan records the approved amendment that replaced it as the live Plan.
+  `ALTER TABLE plans ADD COLUMN amends_plan_id INTEGER REFERENCES plans(id);
+   ALTER TABLE plans ADD COLUMN amended_by_plan_id INTEGER REFERENCES plans(id);
+   ALTER TABLE plans ADD COLUMN replan_ticket_id INTEGER REFERENCES tickets(id);
+   ALTER TABLE plans ADD COLUMN conflicts TEXT;
+   ALTER TABLE plans ADD COLUMN baseline TEXT; -- the live Plan as GitHub held it when the amendment started
+   ALTER TABLE plans ADD COLUMN publication_started INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE plans ADD COLUMN label_swaps TEXT;`,
 ];
 
 // Run outcomes that are not failures: the next Run's instructions skip past them
@@ -241,7 +250,20 @@ export type StoredPlan = {
   draft: PlanDraft | null;
   approvedPlanId?: number;
   publishedIssues: IssueRef[]; // Spec first, then Tickets in draft order
+  amendsPlanId?: number;
+  amendedByPlanId?: number;
+  replanTicketId?: number;
+  conflicts: AmendmentConflict[];
+  baseline?: PlanDraft;
+  publicationStarted: boolean; // an approval attempt has written to GitHub
+  labelSwaps: LabelSwap[];
 };
+
+// A routing label swap an amendment's approval started on one issue: the exact label it
+// replaces (null if none) and the one it puts there.
+export type LabelSwap = { issue: string; field: 'tier' | 'door'; old: string | null; new: string };
+
+export type AmendmentConflict = { key: string; issueNumber: number; reason: string };
 
 export class Store {
   private db: DatabaseSync;
@@ -390,6 +412,11 @@ export class Store {
       .prepare('INSERT INTO approved_plans (repo_id, approved_at) VALUES (?, ?)')
       .run(repoId, approvedAt.toISOString());
     return { id: Number(lastInsertRowid), repoId, approvedAt: approvedAt.toISOString() };
+  }
+
+  getApprovedPlan(id: number): StoredApprovedPlan | undefined {
+    const row = this.db.prepare('SELECT * FROM approved_plans WHERE id = ?').get(id) as Row | undefined;
+    return row && { id: Number(row.id), repoId: Number(row.repo_id), approvedAt: String(row.approved_at) };
   }
 
   addTicket(t: NewTicket): StoredTicket {
@@ -765,13 +792,33 @@ export class Store {
   }
 
   // A new Plan and its idea, saved together so no one ever sees a Plan without its idea.
-  addPlan(plan: { repoId: number; tier: ModelTier; idea: string; createdAt: Date; seedIssueNumber?: number }): StoredPlan {
+  // An amendment starts from the live Plan's draft and names the Plan it amends.
+  addPlan(plan: {
+    repoId: number;
+    tier: ModelTier;
+    idea: string;
+    createdAt: Date;
+    seedIssueNumber?: number;
+    amends?: { planId: number; baseline: PlanDraft; replanTicketId?: number };
+  }): StoredPlan {
     const at = plan.createdAt.toISOString();
     this.db.exec('BEGIN');
     try {
       const { lastInsertRowid } = this.db
-        .prepare("INSERT INTO plans (repo_id, tier, status, created_at, seed_issue_number) VALUES (?, ?, 'thinking', ?, ?)")
-        .run(plan.repoId, JSON.stringify(plan.tier), at, plan.seedIssueNumber ?? null);
+        .prepare(
+          `INSERT INTO plans (repo_id, tier, status, created_at, seed_issue_number, amends_plan_id, draft, baseline, replan_ticket_id)
+           VALUES (?, ?, 'thinking', ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          plan.repoId,
+          JSON.stringify(plan.tier),
+          at,
+          plan.seedIssueNumber ?? null,
+          plan.amends?.planId ?? null,
+          plan.amends ? JSON.stringify(plan.amends.baseline) : null,
+          plan.amends ? JSON.stringify(plan.amends.baseline) : null,
+          plan.amends?.replanTicketId ?? null,
+        );
       const id = Number(lastInsertRowid);
       this.addPlanMessage(id, { from: 'user', text: plan.idea, justDraft: false, at });
       this.db.exec('COMMIT');
@@ -803,6 +850,60 @@ export class Store {
 
   markPlanApproved(id: number, approvedPlanId: number): void {
     this.db.prepare("UPDATE plans SET status = 'approved', approved_plan_id = ? WHERE id = ?").run(approvedPlanId, id);
+  }
+
+  setLabelSwaps(id: number, swaps: LabelSwap[]): void {
+    this.db.prepare('UPDATE plans SET label_swaps = ? WHERE id = ?').run(JSON.stringify(swaps), id);
+  }
+
+  markPublicationStarted(id: number): void {
+    this.db.prepare('UPDATE plans SET publication_started = 1 WHERE id = ?').run(id);
+  }
+
+  setPlanConflicts(id: number, conflicts: AmendmentConflict[]): void {
+    this.db.prepare('UPDATE plans SET conflicts = ? WHERE id = ?').run(JSON.stringify(conflicts), id);
+  }
+
+  setPlanPosition(ticketId: number, planPosition: number): void {
+    this.db.prepare('UPDATE tickets SET plan_position = ? WHERE id = ?').run(planPosition, ticketId);
+  }
+
+  markPlanAmended(id: number, amendedByPlanId: number): void {
+    this.db.prepare('UPDATE plans SET amended_by_plan_id = ? WHERE id = ?').run(amendedByPlanId, id);
+  }
+
+  // The live (approved, not yet amended) Plan a Ticket was published from.
+  livePlanForTicket(ticketId: number): StoredPlan | undefined {
+    const row = this.db.prepare(
+      `SELECT p.* FROM plans p JOIN tickets t ON t.plan_id = p.approved_plan_id
+       WHERE t.id = ? AND p.amended_by_plan_id IS NULL ORDER BY p.id DESC LIMIT 1`,
+    ).get(ticketId) as Row | undefined;
+    return row && toPlan(row);
+  }
+
+  findTicket(repoId: number, issueNumber: number): StoredTicket | undefined {
+    const row = this.db.prepare(`${SELECT_TICKETS} WHERE t.repo_id = ? AND t.issue_number = ?`).get(repoId, issueNumber) as Row | undefined;
+    return row && toTicket(row);
+  }
+
+  // A Ticket's blockers become exactly these; merge evidence already seen is kept.
+  setBlockers(ticketId: number, blockers: Blocker[]): void {
+    const keep = new Set(blockers.map((b) => `${b.owner}/${b.name}#${b.number}`.toLowerCase()));
+    const rows = this.db.prepare('SELECT owner, name, issue_number FROM ticket_blockers WHERE ticket_id = ?').all(ticketId) as Row[];
+    const drop = this.db.prepare('DELETE FROM ticket_blockers WHERE ticket_id = ? AND owner = ? AND name = ? AND issue_number = ?');
+    for (const r of rows) {
+      if (!keep.has(`${r.owner}/${r.name}#${r.issue_number}`.toLowerCase())) drop.run(ticketId, String(r.owner), String(r.name), Number(r.issue_number));
+    }
+    this.recordBlockers(ticketId, blockers);
+  }
+
+  // An amendment rewrote the Ticket's text.
+  syncTicketText(id: number, change: { title: string; body: string }): void {
+    this.db.prepare('UPDATE tickets SET title = ?, body = ? WHERE id = ?').run(change.title, change.body, id);
+  }
+
+  rewriteTicket(id: number, change: { title: string; body: string; planPosition: number }): void {
+    this.db.prepare('UPDATE tickets SET title = ?, body = ?, plan_position = ? WHERE id = ?').run(change.title, change.body, change.planPosition, id);
   }
 
   deletePlan(id: number): void {
@@ -867,6 +968,13 @@ function toPlan(row: Row): StoredPlan {
     ...(row.seed_issue_number == null ? {} : { seedIssueNumber: Number(row.seed_issue_number) }),
     publishedIssues: row.published_issues == null ? [] : (JSON.parse(String(row.published_issues)) as IssueRef[]),
     ...(row.approved_plan_id == null ? {} : { approvedPlanId: Number(row.approved_plan_id) }),
+    ...(row.amends_plan_id == null ? {} : { amendsPlanId: Number(row.amends_plan_id) }),
+    ...(row.amended_by_plan_id == null ? {} : { amendedByPlanId: Number(row.amended_by_plan_id) }),
+    ...(row.replan_ticket_id == null ? {} : { replanTicketId: Number(row.replan_ticket_id) }),
+    conflicts: row.conflicts == null ? [] : (JSON.parse(String(row.conflicts)) as AmendmentConflict[]),
+    ...(row.baseline == null ? {} : { baseline: JSON.parse(String(row.baseline)) as PlanDraft }),
+    publicationStarted: Number(row.publication_started ?? 0) === 1,
+    labelSwaps: row.label_swaps == null ? [] : (JSON.parse(String(row.label_swaps)) as LabelSwap[]),
     draft: row.draft == null ? null : (JSON.parse(String(row.draft)) as PlanDraft),
   };
 }

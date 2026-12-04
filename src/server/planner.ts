@@ -7,6 +7,8 @@ import { z } from 'zod';
 import type { QuotaOwner, TurnOutcome } from './quota.ts';
 import {
   modelTierSchema,
+  type AmendPlanRequest,
+  type ReplanTicketRequest,
   planQuestionSchema,
   type Agent,
   type ApprovedPlan,
@@ -19,9 +21,11 @@ import {
   type StartPlanRequest,
   type TargetRepo,
 } from '../shared/api.ts';
+import { amendmentBase, AmendmentRefused, issueText, livePlan, planDiff, startedReason, type LivePlan } from './amendment.ts';
+import { doorFromLabels, tierFromLabels } from './labels.ts';
 import { planOutcomeSchema, plannerDraftSchema, type AgentRunner, type PlanOutcome, type RunEvent } from './agent-runner.ts';
 import type { Clock } from './clock.ts';
-import type { GitHub } from './github.ts';
+import type { GitHub, IssueRef } from './github.ts';
 import { doorDefinition } from './pr-skill.ts';
 import type { Store, StoredPlan } from './store.ts';
 import { RepoWorkspace } from './workspace.ts';
@@ -46,6 +50,10 @@ export type PlannerDeps = {
   quotaTurnEnded: (agent: Agent, owner: QuotaOwner, outcome: TurnOutcome) => void;
   ladder: () => EscalationSettings['ladder'];
   approveDraft: (id: number, repoId: number, draft: PlanDraft) => Promise<ApprovedPlan>;
+  // An unfinished amendment went back to a draft or was discarded: the Tickets it held may start.
+  amendmentReleased: () => void;
+  // Before an unfinished amendment is discarded: its held Tickets take their state from GitHub.
+  reconcileAmendment: (planId: number) => Promise<void>;
   agentRunner: AgentRunner;
   clock: Clock;
   dataFolder: string;
@@ -76,6 +84,17 @@ function isJustDraft(text: string | undefined): boolean {
   return /^just draft it[.!]*$/i.test((text ?? '').trim());
 }
 
+function amendmentRules(live: LivePlan, locked: string[]): string {
+  const issues = live.tickets.map((t) => `${t.key} is issue #${t.issue.number}`).join('; ');
+  return [
+    `This Plan is already approved and live on the Target Repo: its Spec is issue #${live.spec.number}, and ${issues}.`,
+    'The user wants it amended. Return the whole amended Plan draft. Keep the key of every Ticket you keep; a Ticket you leave out is closed on GitHub, and a new key becomes a new issue.',
+    locked.length > 0
+      ? `These Tickets have started and must stay exactly as they are (same key, title, body, Model Tier, door and blockers): ${locked.join(', ')}.`
+      : 'No Ticket has started yet.',
+  ].join('\n');
+}
+
 const JUST_DRAFT = 'The user says: just draft it. Ask no more questions: return no questions and the complete Plan draft now.';
 
 function canPublish(draft: PlanDraft): boolean {
@@ -100,6 +119,7 @@ export class Planner {
   private listeners = new Set<(event: PlanEvent) => void>();
   private inFlight = new Set<Promise<void>>();
   private approvals = new Map<number, Promise<ApprovedPlan>>();
+  private discarding = new Set<number>();
   private turns = new Map<number, { abort: AbortController; done: Promise<void> }>();
   private stopping = new AbortController();
   private deps: PlannerDeps;
@@ -155,6 +175,80 @@ export class Planner {
     return this.plan(plan.id);
   }
 
+  // Amends an approved Plan through the Planner: a new Plan that starts from the live
+  // Plan's draft, shown as a diff against it until it is approved in its turn.
+  async amend(id: number, req: AmendPlanRequest, replanTicketId?: number): Promise<Plan> {
+    const { store, clock } = this.deps;
+    const check = () => {
+      const target = store.getPlan(id);
+      if (!target) throw new PlanNotFound(`no Plan ${id}`);
+      if (target.amendedByPlanId !== undefined) throw new PlanBusy(`Plan ${id} was amended: amend Plan ${target.amendedByPlanId} instead`);
+      if (!livePlan(store, target)) throw new PlanBusy(`Plan ${id} is not an approved Planner Plan`);
+      if (store.isTargetRepoRemoving(target.repoId)) throw new PlanBusy('The Target Repo is being removed');
+      const open = store.listPlans().find((p) => p.amendsPlanId === id && p.status !== 'approved');
+      if (open) throw new PlanBusy(`Plan ${id} already has an amendment in progress (Plan ${open.id})`);
+      return target;
+    };
+    // The baseline is the live Plan as GitHub holds it now (text, labels, blockers), so
+    // an amendment never shows, undoes or trips over edits the user made there.
+    const baseline = await this.readBaseline(check());
+    const target = check();
+    const plan = store.addPlan({
+      repoId: target.repoId, tier: this.plannerTier(), idea: req.text, createdAt: clock.now(),
+      amends: { planId: id, baseline, ...(replanTicketId === undefined ? {} : { replanTicketId }) },
+    });
+    this.emit(plan.id);
+    this.startTurn(plan.id);
+    return this.plan(plan.id);
+  }
+
+  // Re-plan: the handed-back Ticket's live Plan is amended through the Planner, which
+  // is told why the Ticket came back. Approving the diff queues the rewritten Ticket.
+  async replan(ticketId: number, req: ReplanTicketRequest): Promise<Plan> {
+    const { store } = this.deps;
+    const ticket = store.getTicket(ticketId);
+    if (!ticket) throw new PlanNotFound(`no Ticket ${ticketId}`);
+    if (ticket.state !== 'handback') throw new PlanBusy(`Ticket ${ticketId} is not handed back`);
+    const live = store.livePlanForTicket(ticketId);
+    if (!live) throw new PlanBusy(`Ticket ${ticketId} is not from a Planner Plan, so there is no Plan to amend`);
+    const text = [
+      `Re-plan Ticket #${ticket.issueNumber} (${ticket.title}). It was handed back: ${ticket.handbackReason ?? 'no reason recorded'}`,
+      'Rewrite it so an unattended Run can finish it, or split or drop it, and adjust the rest of the Plan only as needed.',
+      req.text?.trim(),
+    ].filter(Boolean).join('\n\n');
+    return this.amend(live.id, { text }, ticketId);
+  }
+
+  // The live Plan as GitHub holds it now: each issue's title and text, each Ticket's
+  // `model:*` and `door:*` labels (the planned ones where a label is missing), and the
+  // native blockers between the Plan's Tickets.
+  private async readBaseline(target: StoredPlan): Promise<PlanDraft> {
+    const { github } = this.deps;
+    const draft = structuredClone(target.draft!);
+    const [spec, ...refs] = target.publishedIssues;
+    const same = (a: IssueRef, b: IssueRef) =>
+      a.number === b.number && a.owner.toLowerCase() === b.owner.toLowerCase() && a.name.toLowerCase() === b.name.toLowerCase();
+    const keyOf = (ref: IssueRef) => {
+      const index = refs.findIndex((r) => same(r, ref));
+      return index < 0 ? [] : [draft.tickets[index]!.key];
+    };
+    const specIssue = await github.getIssue(spec!.owner, spec!.name, spec!.number);
+    draft.spec = { title: specIssue.title, body: issueText(specIssue.body) };
+    await Promise.all(draft.tickets.map(async (ticket, index) => {
+      const ref = refs[index]!;
+      const [issue, blockers] = await Promise.all([
+        github.getIssue(ref.owner, ref.name, ref.number),
+        github.getBlockers(ref.owner, ref.name, ref.number),
+      ]);
+      ticket.title = issue.title;
+      ticket.body = issueText(issue.body);
+      ticket.tier = tierFromLabels(issue.labels) ?? ticket.tier;
+      ticket.door = doorFromLabels(issue.labels) ?? ticket.door;
+      ticket.blockedBy = blockers.flatMap(keyOf);
+    }));
+    return draft;
+  }
+
   editDraft(id: number, req: EditPlanDraftRequest): Plan {
     const plan = this.plan(id);
     this.requireEditable(plan);
@@ -179,10 +273,14 @@ export class Planner {
 
   async approve(id: number): Promise<ApprovedPlan> {
     const plan = this.plan(id);
-    if (this.stopping.signal.aborted || this.approvals.has(id)) throw new PlanBusy(`Plan ${id} cannot start approval now`);
+    if (this.stopping.signal.aborted || this.approvals.has(id) || this.discarding.has(id)) {
+      throw new PlanBusy(`Plan ${id} cannot start approval now`);
+    }
     if ((plan.status !== 'drafted' && plan.status !== 'publishing') || !plan.draft) throw new PlanBusy(`Plan ${id} is not ready for approval`);
     const draft = plan.draft;
     if (!canPublish(draft)) throw new PlanBusy(`Plan ${id} needs Tickets with unique keys and valid, acyclic blockers`);
+    const refused = [...(plan.diff?.refused ?? []), ...(plan.diff?.conflicts ?? [])];
+    if (refused.length > 0) throw new PlanBusy(refused.map((r) => r.reason).join('; '));
 
     this.deps.store.updatePlan(id, { status: 'publishing' });
     const approval = this.deps.approveDraft(id, plan.repoId, draft);
@@ -191,7 +289,20 @@ export class Planner {
     try {
       const approved = await approval;
       this.emit(id);
+      if (plan.amendsPlanId !== undefined) this.emit(plan.amendsPlanId);
       return approved;
+    } catch (error) {
+      // Refused before any attempt wrote to GitHub: the amendment is a draft again. Once
+      // part of it is on GitHub it stays publishing (its Tickets held) until discarded.
+      const current = this.deps.store.getPlan(id);
+      if (error instanceof AmendmentRefused && current?.status === 'publishing') {
+        if (!current.publicationStarted) {
+          this.deps.store.updatePlan(id, { status: 'drafted' });
+          this.deps.amendmentReleased();
+        }
+        this.emit(id);
+      }
+      throw error;
     } finally {
       this.approvals.delete(id);
     }
@@ -234,10 +345,24 @@ export class Planner {
     const { store } = this.deps;
     const plan = store.getPlan(id);
     if (!plan) throw new PlanNotFound(`no Plan ${id}`);
-    this.requireEditable(plan);
+    // An amendment whose approval is unfinished can be discarded (not while it runs):
+    // whatever it already applied on GitHub stays. Each Ticket it held first takes its
+    // text, Model Tier, door and closure from GitHub, and only then is released.
+    const unfinished = plan.amendsPlanId !== undefined && plan.status === 'publishing';
+    if (unfinished && (this.approvals.has(id) || this.discarding.has(id))) throw new PlanBusy(`Plan ${id} is being approved or discarded`);
+    if (!unfinished) this.requireEditable(plan);
+    if (unfinished) {
+      this.discarding.add(id);
+      try {
+        await this.deps.reconcileAmendment(id);
+      } finally {
+        this.discarding.delete(id);
+      }
+    }
     this.turns.get(id)?.abort.abort();
     store.deletePlan(id);
     for (const listener of this.listeners) listener({ type: 'plan-discarded', planId: id });
+    if (unfinished) this.deps.amendmentReleased();
     await this.workspace(store.getTargetRepo(plan.repoId)!).removePlannerCheckout(id);
   }
 
@@ -315,13 +440,23 @@ export class Planner {
   }
 
   private publicPlan(plan: StoredPlan): Plan {
-    const { sessionId: _sessionId, publishedIssues, ...rest } = plan;
+    const { sessionId: _sessionId, publishedIssues, conflicts: _conflicts, baseline: _baseline, publicationStarted: _started, labelSwaps: _swaps, ...rest } = plan;
+    const diff = this.diff(plan);
     return {
       ...rest,
       ...(plan.approvedPlanId !== undefined ? { specIssue: publishedIssues[0] } : {}),
+      ...(diff ? { diff } : {}),
       messages: this.deps.store.listPlanMessages(plan.id),
     };
   }
+
+  // An amendment not yet approved, against the live Plan as it stands now.
+  private diff(plan: StoredPlan) {
+    const live = amendmentBase(this.deps.store, plan);
+    if (!live || !plan.draft || plan.status === 'approved') return undefined;
+    return { ...planDiff(this.deps.store, live, plan.draft, plan.replanTicketId), conflicts: plan.conflicts };
+  }
+
 
   emit(id: number): void {
     const plan = this.deps.store.getPlan(id);
@@ -413,9 +548,15 @@ export class Planner {
     const reply = plan.draft
       ? [request, "Use the current Plan draft below as the basis for your reply, including the user's direct edits. Return the full updated draft when you redraw it.", JSON.stringify(plan.draft, null, 2)].join('\n\n')
       : request;
+    // An amendment restates the live Plan and which Tickets have started on every turn.
+    const live = amendmentBase(store, plan);
+    const amendment = live && amendmentRules(live, live.tickets.filter((t) => startedReason(store, t, plan.replanTicketId) !== null).map((t) => t.key));
+    const context = `Target Repo: ${repo.owner}/${repo.name} (default branch ${repo.defaultBranch}).`;
     const conversation = plan.sessionId
-      ? reply
-      : `${INTERVIEW_RULES}\n\nTarget Repo: ${repo.owner}/${repo.name} (default branch ${repo.defaultBranch}).\n\nThe idea:\n\n${reply}`;
+      ? [amendment, reply].filter(Boolean).join('\n\n')
+      : amendment
+        ? `${INTERVIEW_RULES}\n\n${context}\n\n${amendment}\n\nThe change the user asks for:\n\n${reply}`
+        : `${INTERVIEW_RULES}\n\n${context}\n\nThe idea:\n\n${reply}`;
     const instructions = `${conversation}\n\nChoose Ticket Model Tiers from the current Ladder (least to most capable). Pick the cheapest capable tier and use the notes as guidance:\n${JSON.stringify(this.deps.ladder())}\n\n${TICKET_RULES}`;
     const folders = this.workspace(repo).plannerFolders(id);
 

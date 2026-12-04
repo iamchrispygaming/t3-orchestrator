@@ -3,7 +3,7 @@
 // text). "New idea" opens a fresh Plan for a chosen Target Repo; every open Plan
 // has a tab. Everything updates from the dashboard's event stream.
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import type { Door, EditPlanDraftRequest, ModelTier, Plan, PlanMessage, PlanRound, PlanStatus, StartPlanRequest, TargetRepo } from '../shared/api.ts';
+import type { Door, EditPlanDraftRequest, ModelTier, Plan, PlanDiff, PlanMessage, PlanRound, PlanStatus, StartPlanRequest, TargetRepo } from '../shared/api.ts';
 import { Icon } from './icons.tsx';
 import { api } from './live.ts';
 import { tierLabel } from './tickets.ts';
@@ -535,15 +535,25 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
   }
 
   async function discard() {
-    if (!confirm('Discard this Plan draft and its chat? Nothing is on GitHub yet, so nothing there changes.')) return;
+    const question = plan.amendsPlanId !== undefined && plan.status === 'publishing'
+      ? 'Discard this amendment? Its approval is unfinished: whatever it already changed on GitHub stays, and the Tickets it held take their text, Model Tier and door from GitHub before they are released.'
+      : 'Discard this Plan draft and its chat? Nothing is on GitHub yet, so nothing there changes.';
+    if (!confirm(question)) return;
     if ((await action.run(() => api.discardPlan(plan.id).then(() => true))) === true) onDiscarded();
+  }
+
+  async function amend() {
+    const text = prompt("What should change in this Plan? Only Tickets that haven't started can change.");
+    if (!text?.trim()) return;
+    const amendment = await action.run(() => api.amendPlan(plan.id, { text }));
+    if (amendment) window.location.hash = `#/planner/${amendment.id}`;
   }
 
   return (
     <section className="flex min-h-0 flex-col" aria-label="Plan draft">
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto px-6 py-5">
         <div className="flex items-center gap-2">
-          <b className="text-base">Plan draft</b>
+          <b className="text-base">{plan.amendsPlanId === undefined ? 'Plan draft' : `Amendment of Plan ${plan.amendsPlanId}`}</b>
           {plan.status === 'approved' || plan.status === 'cancelled' ? (
             <span className="rounded-md bg-violet-400/10 px-2 py-0.5 text-xs font-semibold text-violet-300">on GitHub</span>
           ) : (
@@ -553,6 +563,8 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
             {plan.status === 'thinking' ? 'the Planner is redrawing it…' : 'updates as you answer'}
           </span>
         </div>
+
+        {plan.diff && <AmendmentDiff diff={plan.diff} />}
 
         {!draft ? (
           <p className="text-sm text-mute">The draft appears here as soon as the Planner can write one.</p>
@@ -641,10 +653,20 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
             <a className="text-sm text-blue-400 underline" href="#/tickets">
               See its Tickets
             </a>
-            {plan.status === 'approved' && (
-              <button className={`${button} ml-auto`} disabled={action.busy} onClick={() => void cancel()}>
-                Cancel plan
-              </button>
+            {plan.status === 'approved' && plan.amendedByPlanId === undefined && (
+              <>
+                <button className={`${button} ml-auto`} disabled={action.busy} onClick={() => void amend()}>
+                  Amend plan
+                </button>
+                <button className={button} disabled={action.busy} onClick={() => void cancel()}>
+                  Cancel plan
+                </button>
+              </>
+            )}
+            {plan.amendedByPlanId !== undefined && (
+              <a className="ml-auto text-sm text-blue-400 underline" href={`#/planner/${plan.amendedByPlanId}`}>
+                Amended by Plan {plan.amendedByPlanId}
+              </a>
             )}
             {action.error && <span role="alert" className="text-sm text-red-300">{action.error}</span>}
           </>
@@ -652,7 +674,7 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
           <>
             <button
               className="rounded-md bg-green-600 px-3 py-1.5 text-sm font-semibold hover:bg-green-500 disabled:opacity-40"
-              disabled={action.busy || !draft || unsaved.size > 0 || (plan.status !== 'drafted' && plan.status !== 'publishing')}
+              disabled={action.busy || !draft || unsaved.size > 0 || (plan.diff?.refused.length ?? 0) + (plan.diff?.conflicts.length ?? 0) > 0 || (plan.status !== 'drafted' && plan.status !== 'publishing')}
               onClick={() => void action.run(() => api.approvePlan(plan.id))}
               title={
                 unsaved.size > 0
@@ -662,10 +684,14 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
                     : undefined
               }
             >
-              {plan.status === 'publishing' ? 'Retry approval' : 'Approve plan'}
+              {plan.status === 'publishing' ? 'Retry approval' : plan.amendsPlanId === undefined ? 'Approve plan' : 'Approve amendment'}
             </button>
-            <button className={button} disabled={action.busy || plan.status === 'publishing'} onClick={discard}>
-              Discard
+            <button
+              className={button}
+              disabled={action.busy || (plan.status === 'publishing' && plan.amendsPlanId === undefined)}
+              onClick={discard}
+            >
+              {plan.amendsPlanId === undefined ? 'Discard' : 'Discard amendment'}
             </button>
             {action.error ? (
               <span role="alert" className="text-sm text-red-300">{action.error}</span>
@@ -674,7 +700,9 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
             ) : (
               draft && (
                 <span className="ml-auto text-xs text-mute">
-                  Posts the Spec + {draft.tickets.length} sub-issue{draft.tickets.length === 1 ? '' : 's'} to {repo}
+                  {plan.diff
+                    ? `Applies the diff to ${repo}`
+                    : `Posts the Spec + ${draft.tickets.length} sub-issue${draft.tickets.length === 1 ? '' : 's'} to ${repo}`}
                 </span>
               )
             )}
@@ -682,5 +710,36 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
         )}
       </div>
     </section>
+  );
+}
+
+// What approving an amendment changes on GitHub, against the live Plan.
+function AmendmentDiff({ diff }: { diff: PlanDiff }) {
+  const rows: { mark: string; style: string; text: string }[] = [
+    ...(diff.spec ? [{ mark: '~', style: 'text-amber-300', text: 'Spec text' }] : []),
+    ...diff.added.map((t) => ({ mark: '+', style: 'text-green-300', text: `${t.key} ${t.title} (new issue)` })),
+    ...diff.changed.map((t) => ({ mark: '~', style: 'text-amber-300', text: `#${t.issueNumber} ${t.title}: ${t.fields.join(', ')}` })),
+    ...diff.removed.map((t) => ({ mark: '-', style: 'text-red-300', text: `#${t.issueNumber} ${t.title} (closed)` })),
+    ...diff.addedEdges.map((e) => ({ mark: '+', style: 'text-green-300', text: `${e.key} after ${e.blockedBy}` })),
+    ...diff.removedEdges.map((e) => ({ mark: '-', style: 'text-red-300', text: `${e.key} after ${e.blockedBy}` })),
+  ];
+  return (
+    <div className="grid gap-1.5 rounded-xl border border-line bg-panel p-4 text-[13px]" aria-label="Amendment diff">
+      <b className="text-sm">Changes to the live Plan</b>
+      {rows.length === 0 ? (
+        <span className="text-mute">No changes yet.</span>
+      ) : (
+        <ul className="grid gap-0.5 font-mono text-xs">
+          {rows.map((row, i) => (
+            <li key={i} className={row.style}>
+              {row.mark} {row.text}
+            </li>
+          ))}
+        </ul>
+      )}
+      {[...diff.refused, ...diff.conflicts].map((r, i) => (
+        <p key={i} role="alert" className="text-xs text-red-300">{r.reason}</p>
+      ))}
+    </div>
   );
 }

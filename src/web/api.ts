@@ -13,6 +13,8 @@ import {
   ticketDetailSchema,
   ticketSchema,
   type AddTargetRepoRequest,
+  type AmendPlanRequest,
+  type ReplanTicketRequest,
   type EditPlanDraftRequest,
   type ListTicketsQuery,
   type ModelTier,
@@ -111,6 +113,12 @@ export function createApiClient(fetchFn: FetchFn) {
     },
     async replyToPlan(id: number, req: ReplyToPlanRequest) {
       return planSchema.parse(await post(`/api/plans/${id}/messages`, req));
+    },
+    async replanTicket(id: number, req: ReplanTicketRequest = {}) {
+      return planSchema.parse(await post(`/api/tickets/${id}/replan`, req));
+    },
+    async amendPlan(id: number, req: AmendPlanRequest) {
+      return planSchema.parse(await post(`/api/plans/${id}/amend`, req));
     },
     async approvePlan(id: number) {
       return approvedPlanSchema.parse(await post(`/api/plans/${id}/approve`, {}));

@@ -49,6 +49,11 @@ export interface GitHub {
   getRepo(owner: string, name: string): Promise<RepoInfo>;
   getIssue(owner: string, name: string, number: number): Promise<Issue>;
   closeIssue(owner: string, name: string, number: number): Promise<void>;
+  // Changes only the fields given (a Plan amendment rewriting a Ticket or the Spec).
+  updateIssue(issue: IssueRef, change: { title?: string; body?: string }): Promise<void>;
+  // Label edits one label at a time, so other labels on the issue are never touched.
+  addLabels(issue: IssueRef, labels: string[]): Promise<void>;
+  removeLabel(issue: IssueRef, label: string): Promise<void>;
   createIssue(repo: Omit<IssueRef, 'number'>, issue: NewIssue): Promise<IssueRef>;
   // The issue (open or closed) whose body contains `marker`, or null. Plan publication
   // looks a hidden marker up before each create, so a create whose answer was lost,
@@ -61,6 +66,7 @@ export interface GitHub {
   // Relationship writes are idempotent so a partially published Plan can be retried.
   addSubIssue(parent: IssueRef, child: IssueRef): Promise<void>;
   addBlocker(blocked: IssueRef, blocker: IssueRef): Promise<void>;
+  removeBlocker(blocked: IssueRef, blocker: IssueRef): Promise<void>;
   // The issues blocking this one (native GitHub issue dependencies, same repo).
   getBlockers(owner: string, name: string, number: number): Promise<Blocker[]>;
   getPullRequestTitle(owner: string, name: string, number: number): Promise<string>;
