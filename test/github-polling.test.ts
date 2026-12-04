@@ -429,6 +429,26 @@ describe('following GitHub by polling', () => {
     expect(pr.comments.filter((comment) => /plan.*cancelled/i.test(comment))).toHaveLength(1);
   });
 
+  it('closes the PR when a Retry reopens it after the cancellation started', async () => {
+    const { draftId, first, prNumber } = await closedPrHandback();
+    const ladderTier = (await api.getSettings()).ladder[0]!;
+
+    const reopen = releaseInTeardown(github.holdReopenPullRequest());
+    const retrying = api.retryTicket(first.id, ladderTier).then(() => 'ok', (error: Error) => error.message);
+    await reopen.arrived; // Retry's reopen is in flight; the PR is still closed on GitHub
+    const cancelling = api.cancelPlan(draftId);
+    await untilIdle(); // the cancellation has started and waits on the Retry
+    reopen.release(); // the reopen lands
+    await cancelling;
+    expect(await retrying).toMatch(/409.*being cancelled/);
+    await poll();
+
+    expect((await api.getTicket(first.id)).state).toBe('cancelled');
+    const pr = github.pulls('acme', 'widgets').find((pr) => pr.number === prNumber)!;
+    expect(pr).toMatchObject({ state: 'closed', merged: false });
+    expect(pr.comments.filter((comment) => /plan.*cancelled/i.test(comment))).toHaveLength(1);
+  });
+
   it('leaves a cancellation with no saved PR number to the first poll after a restart', async () => {
     const widgets = await addRepo('widgets');
     const ticket = await register(widgets, 7, { door: 'one-way', labels: ['door:one-way'] });

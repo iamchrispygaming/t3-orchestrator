@@ -58,6 +58,12 @@ export class FakeGitHub implements GitHub {
 
   async reopenPullRequest(owner: string, name: string, number: number): Promise<void> {
     this.maybeFail('reopenPullRequest');
+    const hold = this.reopenHold;
+    if (hold) {
+      this.reopenHold = undefined;
+      hold.arrived();
+      await hold.released;
+    }
     const pull = this.pull(owner, name, number);
     if (pull.merged) throw new Error(`PR #${number} was merged`);
     pull.state = 'open';
@@ -76,6 +82,7 @@ export class FakeGitHub implements GitHub {
   private issueLookupStarted: (() => void) | null = null;
   private issueHolds: (Hold & { key: string; skip: number })[] = [];
   private pullHolds: (Hold & { key: string })[] = [];
+  private reopenHold: Hold | undefined;
   private createHold: (Hold & { number?: number }) | undefined;
   private loseCreateIssueAfter: number | null = null;
   private readRepoHolds = new Map<string, Hold>();
@@ -182,6 +189,15 @@ export class FakeGitHub implements GitHub {
     const arrival = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     this.pullHolds.push({ key: this.issueKey(owner, name, number), arrived: arrival.resolve, released: release.promise });
+    return { arrived: arrival.promise, release: () => release.resolve() };
+  }
+
+  // Delays the next reopenPullRequest: the PR reopens on GitHub only at `release()`,
+  // as a slow write would land late.
+  holdReopenPullRequest() {
+    const arrival = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    this.reopenHold = { arrived: arrival.resolve, released: release.promise };
     return { arrived: arrival.promise, release: () => release.resolve() };
   }
 

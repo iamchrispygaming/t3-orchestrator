@@ -217,6 +217,9 @@ export class Engine {
   private decidingMerge = new Map<number, Promise<void>>();
   // Tickets being cancelled: no merge decision may merge them meanwhile.
   private cancelling = new Map<number, Promise<void>>();
+  // Retry and Take over in flight, per Ticket: a cancellation waits for them, so a
+  // reopen still on its way to GitHub lands before the cancellation's close and re-read.
+  private handbackActions = new Map<number, Promise<unknown>>();
   private cancellingPlans = new Map<number, Promise<void>>();
   private cancelledCleanup = new Map<number, Promise<void>>();
   private reconciliationNeeded = new Set<number>();
@@ -388,7 +391,7 @@ export class Engine {
     if (!found) throw new NotFound(`no Ticket ${id}`);
     const repo = store.getTargetRepo(found.repoId);
     if (!repo) throw new Refused('The Target Repo was removed');
-    return this.withRepoLock(repo.owner, repo.name, async () => {
+    const work = this.withRepoLock(repo.owner, repo.name, async () => {
       const ticket = store.getTicket(id)!;
       if (ticket.state !== 'handback') throw new Refused(`Ticket ${id} is not handed back`);
       this.assertHandedBack(id);
@@ -397,6 +400,12 @@ export class Engine {
       }
       return action(ticket, repo);
     });
+    const settled = work.then(() => undefined, () => undefined);
+    this.handbackActions.set(id, settled);
+    void settled.then(() => {
+      if (this.handbackActions.get(id) === settled) this.handbackActions.delete(id);
+    });
+    return work;
   }
 
   // Retry and Take over act only on a Handback that no cancellation has started on.
@@ -597,7 +606,7 @@ export class Engine {
     this.pendingMerges.delete(id);
     const active = this.activeWork.get(id);
     active?.controller.abort('cancelled');
-    await Promise.allSettled([this.decidingMerge.get(id), active?.settled]);
+    await Promise.allSettled([this.decidingMerge.get(id), active?.settled, this.handbackActions.get(id)]);
 
     // The PR's identity is saved before the first remote write, so a retry or a
     // restart closes the same PR without needing a snapshot that still shows it.
