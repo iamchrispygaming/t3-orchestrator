@@ -81,6 +81,26 @@ export async function deleteRunLogs(dataFolder: string, runIds: number[]): Promi
   }
 }
 
+export function plannerLogPath(dataFolder: string, planId: number): string {
+  return join(dataFolder, 'logs', `planner-${planId}.jsonl`);
+}
+
+// One line of a Plan's raw Planner output, across all its turns.
+export async function appendPlannerLog(dataFolder: string, planId: number, event: unknown): Promise<void> {
+  const path = plannerLogPath(dataFolder, planId);
+  assertDataPath(dataFolder, path);
+  await mkdir(dirname(path), { recursive: true });
+  assertDataPath(dataFolder, path);
+  await appendFile(path, `${JSON.stringify(event)}
+`);
+}
+
+export async function deletePlannerLog(dataFolder: string, planId: number): Promise<void> {
+  const path = plannerLogPath(dataFolder, planId);
+  assertDataPath(dataFolder, path);
+  await rm(path, { force: true });
+}
+
 // Count files without following symlinks out of the data folder. A Run or
 // housekeeping can delete an entry while the scan is in progress.
 export async function dataFolderSize(path: string): Promise<number> {

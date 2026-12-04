@@ -592,7 +592,7 @@ export class Store {
     });
   }
 
-  // Merged (or, later, cancelled): the Ticket's work is over, from `at`.
+  // Merged or Cancelled: the Ticket's work is over, from `at`.
   // A Merged Ticket's cancellation mark is cleared: the merge won. A Cancelled one keeps
   // it, which says where it was cancelled from.
   finishTicket(id: number, state: Extract<TicketState, 'merged' | 'cancelled'>, at: Date): void {
@@ -603,16 +603,31 @@ export class Store {
     ).run(state, at.toISOString(), state, id);
   }
 
-  // Finished Tickets whose finish is at or before `cutoff` and whose Run logs are still kept.
+  // Merged or Cancelled Tickets whose finish is at or before `cutoff` and whose Run logs are still kept.
   ticketLogsFinishedBefore(cutoff: Date): { ticketId: number; runIds: number[] }[] {
     const tickets = this.db
-      .prepare("SELECT id FROM tickets WHERE state = 'merged' AND finished_at <= ? AND logs_deleted_at IS NULL ORDER BY id")
+      .prepare("SELECT id FROM tickets WHERE state IN ('merged', 'cancelled') AND finished_at <= ? AND logs_deleted_at IS NULL ORDER BY id")
       .all(cutoff.toISOString()) as Row[];
     const runs = this.db.prepare('SELECT id FROM runs WHERE ticket_id = ? ORDER BY id');
     return tickets.map((t) => ({
       ticketId: Number(t.id),
       runIds: (runs.all(Number(t.id)) as Row[]).map((r) => Number(r.id)),
     }));
+  }
+
+  // Plans whose approved Plan has Tickets, all of them Merged or Cancelled, the last at or
+  // before `cutoff`: their Planner logs are past retention. An amendment shares its
+  // approved Plan with the Plan it amends, so both are listed.
+  plansFinishedBefore(cutoff: Date): number[] {
+    const rows = this.db
+      .prepare(
+        `SELECT p.id FROM plans p JOIN tickets t ON t.plan_id = p.approved_plan_id
+         GROUP BY p.id
+         HAVING SUM(t.state NOT IN ('merged', 'cancelled')) = 0 AND MAX(t.finished_at) <= ?
+         ORDER BY p.id`,
+      )
+      .all(cutoff.toISOString()) as Row[];
+    return rows.map((r) => Number(r.id));
   }
 
   markTicketLogsDeleted(ticketId: number, at: Date): void {
