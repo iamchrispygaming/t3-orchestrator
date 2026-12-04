@@ -75,6 +75,7 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
   const clock = deps.clock ?? systemClock;
   const log = deps.log ?? ((message: string, error?: unknown) => console.error(message, error));
   const engine = new Engine({
+    planChanged: (id) => planner.emit(id),
     store,
     github: deps.github,
     agentRunner: deps.agentRunner,
@@ -214,6 +215,7 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     const detail: TicketDetail = {
       ...ticket,
       takeover: engine.takeoverLocation(id),
+      keptFolders: engine.keptFolders(id),
       runs: store.listRuns(id),
       reviews: store.listReviews(id),
       output: engine.output(id),
@@ -281,6 +283,12 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
   app.post('/api/plans/:id/approve', async (c) =>
     c.json(await planner.approve(Number(c.req.param('id'))), 201),
   );
+
+  app.post('/api/plans/:id/cancel', async (c) => {
+    const id = Number(c.req.param('id'));
+    await engine.cancelPlan(id);
+    return c.json(planner.plan(id));
+  });
 
   app.delete('/api/plans/:id', async (c) => {
     await planner.discard(Number(c.req.param('id')));

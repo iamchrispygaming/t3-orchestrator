@@ -12,6 +12,7 @@ const refuse = (what: string) => async (): Promise<never> => {
 export const unwiredGitHub: GitHub = {
   getRepo: refuse('GitHub'),
   getIssue: refuse('GitHub'),
+  closeIssue: refuse('GitHub'),
   createIssue: refuse('GitHub'),
   findIssueByMarker: refuse('GitHub'),
   ensureIssueComment: refuse('GitHub'),
@@ -19,6 +20,7 @@ export const unwiredGitHub: GitHub = {
   addBlocker: refuse('GitHub'),
   getPullRequestTitle: refuse('GitHub'),
   reopenPullRequest: refuse('GitHub'),
+  closePullRequest: refuse('GitHub'),
   createPullRequest: refuse('GitHub'),
   updatePullRequest: refuse('GitHub'),
   commentOnPullRequest: refuse('GitHub'),

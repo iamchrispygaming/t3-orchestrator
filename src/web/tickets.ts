@@ -9,6 +9,7 @@ export const STATE_LABELS: Record<TicketState, string> = {
   reviewing: 'In review',
   'awaiting-merge': 'Awaiting merge',
   merged: 'Merged',
+  cancelled: 'Cancelled',
   handback: 'Handed back',
   'taken-over': 'Taken over',
   paused: 'Paused',
@@ -21,6 +22,7 @@ export const STATE_STYLES: Record<TicketState, string> = {
   reviewing: 'text-blue-400 bg-blue-500/10',
   'awaiting-merge': 'text-amber-300 bg-amber-400/10',
   merged: 'text-violet-300 bg-violet-400/10',
+  cancelled: 'text-zinc-400 bg-white/5',
   handback: 'text-red-300 bg-red-400/10',
   'taken-over': 'text-zinc-300 bg-white/5',
   paused: 'text-orange-300 bg-orange-400/10',
@@ -32,7 +34,7 @@ export function needsYou(ticket: Ticket): boolean {
   return NEEDS_YOU.has(ticket.state);
 }
 
-const ORDER: TicketState[] = ['handback', 'awaiting-merge', 'reviewing', 'running', 'ready', 'waiting', 'taken-over', 'merged'];
+const ORDER: TicketState[] = ['handback', 'awaiting-merge', 'reviewing', 'running', 'ready', 'waiting', 'taken-over', 'merged', 'cancelled'];
 
 // Cards needing the user first, then the rest by how far along they are.
 export function cardOrder(tickets: Ticket[]): Ticket[] {

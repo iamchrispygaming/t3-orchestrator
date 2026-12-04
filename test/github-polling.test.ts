@@ -1,17 +1,19 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { GITHUB_POLL_INTERVAL_MS } from '../src/server/poller.ts';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { Door, ModelTier, Ticket } from '../src/shared/api.ts';
 import { createApiClient, type ApiClient } from '../src/web/api.ts';
 import type { RunRequest } from '../src/server/agent-runner.ts';
-import { approve, done, FakeAgentRunner } from './support/fake-agent-runner.ts';
+import { approve, done, drafted, FakeAgentRunner } from './support/fake-agent-runner.ts';
 import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
+import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote } from './support/git.ts';
-import { untilIdle } from './support/idle.ts';
+import { untilIdle, untilTrue } from './support/idle.ts';
 
 const haiku: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
 const sonnet: ModelTier = { agent: 'claude', model: 'sonnet', effort: 'medium' };
@@ -42,7 +44,7 @@ describe('following GitHub by polling', () => {
   let holds: Map<string, Deferred>;
   // Per issue (key `repo#n`): how each of its next Runs goes, in order; then a Run just succeeds.
   let releaseGitHub: (() => void)[];
-  let runScript: Map<string, { fail?: boolean; hold?: Deferred }[]>;
+  let runScript: Map<string, { fail?: boolean; needsPermission?: boolean; hold?: Deferred }[]>;
 
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), 't3o-test-'));
@@ -60,8 +62,10 @@ describe('following GitHub by polling', () => {
     for (let i = 0; i < 20; i++) {
       agent.script('run', async (req) => {
         const key = `${basename(join(req.cwd, '..', '..'))}#${basename(req.cwd)}`;
-        commitFile(req.cwd, `hello-${i}.txt`, 'hello\n', 'Add a hello file');
         const step = runScript.get(key)?.shift();
+        // Hands back before committing anything, so no PR is published.
+        if (step?.needsPermission) return done({ status: 'needs-permission', reason: 'Need a permission' });
+        commitFile(req.cwd, `hello-${i}.txt`, 'hello\n', 'Add a hello file');
         if (step) {
           await step.hold?.promise;
           if (step.fail) return done({ status: 'failed', reason: 'scripted failure' });
@@ -69,6 +73,7 @@ describe('following GitHub by polling', () => {
         const held = holds.get(key);
         if (held) {
           req.signal.addEventListener('abort', held.release, { once: true });
+          if (req.signal.aborted) held.release(); // aborted while it was committing
           await held.promise;
         }
         return done(holds.get(key)?.oneWay ? { door: 'one-way' } : {});
@@ -86,7 +91,7 @@ describe('following GitHub by polling', () => {
   });
 
   async function startServer() {
-    server = createServer({ env: { T3O_DATA_DIR: join(root, 'data') }, github, agentRunner: agent, clock });
+    server = createServer({ env: { T3O_DATA_DIR: join(root, 'data') }, github, agentRunner: agent, clock, notifier: new FakeNotifier() });
     api = createApiClient((path, init) => Promise.resolve(server.app.request(path, init)));
     const events = await api.events();
     let open = true;
@@ -166,6 +171,304 @@ describe('following GitHub by polling', () => {
     agent.calls
       .filter((c: RunRequest) => c.mode === 'run' && c.cwd.endsWith(join(repo, 'work', String(issueNumber))))
       .map((c) => c.tier);
+
+  it('cancels a Ticket closed on GitHub, aborts its Run and clears its folders', async () => {
+    const repo = await addRepo('widgets');
+    const ticket = await register(repo, 7, { hold: true });
+    await untilTrue(() => runTiers('widgets', 7).length > 0, 'the first Run');
+    expect(runTiers('widgets', 7)).toEqual([haiku]);
+    const run = agent.calls.find((call) => call.mode === 'run')!;
+    expect(existsSync(run.cwd)).toBe(true);
+
+    github.closeIssue('acme', 'widgets', 7);
+    await poll();
+
+    expect(run.signal.aborted).toBe(true);
+    await reached(ticket.id, (t) => t.state === 'cancelled');
+    expect((await api.getTicket(ticket.id)).state).toBe('cancelled');
+    await untilTrue(() => !existsSync(run.cwd), 'the worktree is deleted');
+    await untilTrue(() => !existsSync(join(root, 'data', 'repos', 'acme', 'widgets', 'scratch', '7')), 'the scratch folder is deleted');
+    await restart();
+    await poll();
+    expect((await api.getTicket(ticket.id)).state).toBe('cancelled');
+    expect(runTiers('widgets', 7)).toEqual([haiku]);
+  });
+
+  async function approveGreetingsPlan() {
+    const repo = await addRepo('widgets');
+    agent.script('plan', () => drafted({
+      spec: { title: 'Greetings', body: 'Say hello.' },
+      tickets: ['first', 'second', 'third'].map((key) => ({
+        key, title: key, body: 'Say hello.', tier: haiku, tierReason: 'Small edit.',
+        door: 'one-way', blockedBy: [],
+      })),
+    }));
+    const plan = await api.startPlan({ repoId: repo.id, idea: 'Greetings' });
+    await untilTrue(async () => (await api.getPlan(plan.id)).status === 'drafted', 'the Plan is drafted');
+    return { draftId: plan.id, ...(await api.approvePlan(plan.id)) };
+  }
+
+  it('cancels unmerged Tickets and closes their PRs with a comment when the Spec closes', async () => {
+    const { spec, tickets: [first, second, third] } = await approveGreetingsPlan();
+    await reached(first!.id, (t) => t.state === 'awaiting-merge');
+    await reached(second!.id, (t) => t.state === 'awaiting-merge');
+    await reached(third!.id, (t) => t.state === 'awaiting-merge');
+    const firstPR = (await api.getTicket(first!.id)).prNumber!;
+    github.mergeOnGitHub('acme', 'widgets', firstPR);
+    github.closeIssue('acme', 'widgets', spec!.number);
+    await poll();
+
+    expect((await api.getTicket(first!.id)).state).toBe('merged');
+    for (const ticket of [second!, third!]) {
+      const current = await api.getTicket(ticket.id);
+      expect(current.state).toBe('cancelled');
+      expect(seen.some((event) => event.id === ticket.id && event.state === 'cancelled')).toBe(true);
+      await untilTrue(() => github.pulls('acme', 'widgets').find((pr) => pr.number === current.prNumber)?.state === 'closed', 'its PR is closed');
+      expect(github.pulls('acme', 'widgets').find((pr) => pr.number === current.prNumber))
+        .toMatchObject({ state: 'closed', merged: false, comments: expect.arrayContaining([expect.stringMatching(/plan.*cancelled/i)]) });
+    }
+  });
+
+  it('cancels a Plan from the API, stops its Review and closes the Spec', async () => {
+    const held = deferred();
+    holds.set('review:widgets#1001', held);
+    const { draftId, spec, tickets } = await approveGreetingsPlan();
+    await untilTrue(() => reviewStarted('widgets', 1001), 'the Review starts');
+    const review = agent.calls.find((call) => call.mode === 'review' && basename(call.cwd) === '1001')!;
+
+    const response = api.cancelPlan(draftId);
+    try {
+      await untilTrue(() => review.signal.aborted, 'the Review is aborted');
+    } finally {
+      held.release();
+    }
+    expect((await response).status).toBe('cancelled');
+
+    expect((await api.getPlan(draftId)).status).toBe('cancelled');
+    expect((await github.getIssue('acme', 'widgets', spec!.number)).state).toBe('closed');
+    for (const ticket of tickets) {
+      expect((await api.getTicket(ticket.id)).state).toBe('cancelled');
+      expect(seen.some((event) => event.id === ticket.id && event.state === 'cancelled')).toBe(true);
+    }
+    expect(github.pulls('acme', 'widgets')).toContainEqual(expect.objectContaining({
+      number: (await api.getTicket(tickets[0]!.id)).prNumber,
+      state: 'closed',
+      comments: expect.arrayContaining([expect.stringMatching(/plan.*cancelled/i)]),
+    }));
+  });
+
+  // Merged, not Cancelled: no cancellation comment, and the folders go as for any merge.
+  it('keeps a Ticket whose PR merged after the Cancel Plan snapshot Merged', async () => {
+    const { draftId, tickets: [first, second] } = await approveGreetingsPlan();
+    for (const ticket of [first!, second!]) await reached(ticket.id, (t) => t.state === 'awaiting-merge');
+    const { prNumber, issueNumber } = await api.getTicket(first!.id);
+    const worktree = join(root, 'data', 'repos', 'acme', 'widgets', 'work', String(issueNumber));
+    expect(existsSync(worktree)).toBe(true);
+
+    const snapshot = releaseInTeardown(github.holdReadRepo('acme', 'widgets'));
+    const response = api.cancelPlan(draftId);
+    await snapshot.arrived; // the snapshot still shows the PR open
+    github.mergeOnGitHub('acme', 'widgets', prNumber!);
+    snapshot.release();
+    await response;
+
+    await reached(first!.id, (t) => t.state === 'merged');
+    expect((await api.getTicket(first!.id)).state).toBe('merged');
+    expect((await api.getTicket(second!.id)).state).toBe('cancelled');
+    await poll();
+    expect((await api.getTicket(first!.id)).state).toBe('merged');
+    expect(github.pulls('acme', 'widgets').find((pr) => pr.number === prNumber)!.comments)
+      .not.toContainEqual(expect.stringMatching(/plan.*cancelled/i));
+  });
+
+  it("closes a Taken-over Ticket's own PR, found by branch, when its Plan is cancelled", async () => {
+    runScript.set('widgets#1001', [{ needsPermission: true }]);
+    const { draftId, tickets: [first] } = await approveGreetingsPlan();
+    await reached(first!.id, (t) => t.state === 'handback');
+    expect((await api.getTicket(first!.id)).prNumber).toBeNull();
+    const { branch } = await api.takeOverTicket(first!.id);
+    await reached(first!.id, (t) => t.state === 'taken-over');
+    // Opened by hand, with no closing keyword, and not yet seen by a poll.
+    const number = github.openPullRequestOnGitHub('acme', 'widgets', { head: branch, base: 'main', title: 'By hand', body: 'Finished it.' });
+
+    await api.cancelPlan(draftId);
+
+    expect((await api.getTicket(first!.id)).state).toBe('cancelled');
+    expect(github.pulls('acme', 'widgets').find((pr) => pr.number === number)).toMatchObject({
+      state: 'closed', merged: false, comments: [expect.stringMatching(/plan.*cancelled/i)],
+    });
+  });
+
+  // Hands a Plan's first Ticket back with no PR, then takes it over.
+  async function takenOverPlanTicket() {
+    runScript.set('widgets#1001', [{ needsPermission: true }]);
+    const approved = await approveGreetingsPlan();
+    const first = approved.tickets[0]!;
+    await reached(first.id, (t) => t.state === 'handback');
+    const location = await api.takeOverTicket(first.id);
+    await reached(first.id, (t) => t.state === 'taken-over');
+    return { ...approved, first, location };
+  }
+
+  it('keeps a Ticket Merged when its PR merges while cancellation reads it', async () => {
+    const { draftId, tickets: [first, second] } = await approveGreetingsPlan();
+    for (const ticket of [first!, second!]) await reached(ticket.id, (t) => t.state === 'awaiting-merge');
+    const { prNumber } = await api.getTicket(first!.id);
+
+    const read = releaseInTeardown(github.holdGetPullRequest('acme', 'widgets', prNumber!));
+    const response = api.cancelPlan(draftId).then(() => 'done', () => 'failed');
+    await read.arrived; // cancellation's fresh read sees the PR open
+    github.mergeOnGitHub('acme', 'widgets', prNumber!);
+    read.release();
+    await response;
+    await poll();
+    await restart();
+    await poll();
+
+    expect((await api.getTicket(first!.id)).state).toBe('merged');
+    expect((await api.getTicket(second!.id)).state).toBe('cancelled');
+  });
+
+  it("resumes closing a Taken-over Ticket's hand-opened PR after a failed close and a restart", async () => {
+    const { draftId, first, location } = await takenOverPlanTicket();
+    const number = github.openPullRequestOnGitHub('acme', 'widgets', {
+      head: location.branch, base: 'main', title: 'By hand', body: 'Finished it.',
+    });
+
+    github.failNext('closePullRequest', 2); // the close and its one retry
+    await expect(api.cancelPlan(draftId)).rejects.toThrow();
+    expect(await api.getTicket(first.id)).toMatchObject({ state: 'taken-over', prNumber: number });
+    expect(github.pulls('acme', 'widgets').find((pr) => pr.number === number)).toMatchObject({ state: 'open' });
+
+    await restart();
+    await reached(first.id, (t) => t.state === 'cancelled');
+    expect(github.pulls('acme', 'widgets').find((pr) => pr.number === number)).toMatchObject({
+      state: 'closed', merged: false, comments: [expect.stringMatching(/plan.*cancelled/i)],
+    });
+    // Cancel Plan again: still one comment.
+    await api.cancelPlan(draftId);
+    expect(github.pulls('acme', 'widgets').find((pr) => pr.number === number)!.comments).toHaveLength(1);
+  });
+
+  it("never takes a fork's PR with the same branch name for a Taken-over Ticket's", async () => {
+    const { draftId, first, location } = await takenOverPlanTicket();
+    const fork = github.openPullRequestOnGitHub('acme', 'widgets', {
+      head: location.branch, base: 'main', title: 'From a fork', body: 'Unrelated.', headRepo: { owner: 'someone', name: 'widgets' },
+    });
+
+    await api.cancelPlan(draftId);
+
+    expect((await api.getTicket(first.id))).toMatchObject({ state: 'cancelled', prNumber: null });
+    expect(github.pulls('acme', 'widgets').find((pr) => pr.number === fork)).toMatchObject({ state: 'open', comments: [] });
+  });
+
+  it('keeps the folders of handed-back and Taken-over Tickets it cancels, and says where', async () => {
+    runScript.set('widgets#1002', [{ needsPermission: true }]);
+    const { draftId, first, location, tickets } = await takenOverPlanTicket();
+    writeFileSync(join(location.worktree, 'my-notes.txt'), 'uncommitted\n');
+    const second = tickets[1]!;
+    await reached(second.id, (t) => t.state === 'handback');
+    const handbackFolders = {
+      worktree: join(root, 'data', 'repos', 'acme', 'widgets', 'work', '1002'),
+      scratch: join(root, 'data', 'repos', 'acme', 'widgets', 'scratch', '1002'),
+    };
+
+    await api.cancelPlan(draftId);
+    await restart();
+    await poll();
+
+    expect(await api.getTicket(first.id)).toMatchObject({
+      state: 'cancelled', keptFolders: { worktree: location.worktree, scratch: join(root, 'data', 'repos', 'acme', 'widgets', 'scratch', '1001') },
+    });
+    expect(existsSync(join(location.worktree, 'my-notes.txt'))).toBe(true);
+    expect(await api.getTicket(second.id)).toMatchObject({ state: 'cancelled', keptFolders: handbackFolders });
+    expect(existsSync(handbackFolders.worktree)).toBe(true);
+  });
+
+  // A Plan's first Ticket, handed back because its PR was closed on GitHub.
+  async function closedPrHandback() {
+    const approved = await approveGreetingsPlan();
+    const first = approved.tickets[0]!;
+    await reached(first.id, (t) => t.state === 'awaiting-merge');
+    const { prNumber } = await api.getTicket(first.id);
+    await github.closePullRequest('acme', 'widgets', prNumber!);
+    await poll();
+    await reached(first.id, (t) => t.state === 'handback');
+    return { ...approved, first, prNumber: prNumber! };
+  }
+
+  it('refuses Retry and Take over once a cancellation has started', async () => {
+    const { draftId, first, prNumber } = await closedPrHandback();
+    const ladderTier = (await api.getSettings()).ladder[0]!;
+
+    const read = releaseInTeardown(github.holdGetPullRequest('acme', 'widgets', prNumber));
+    const cancelling = api.cancelPlan(draftId);
+    await read.arrived; // the cancellation has started and sees the PR closed
+    await expect(api.retryTicket(first.id, ladderTier)).rejects.toThrow(/409.*being cancelled/);
+    await expect(api.takeOverTicket(first.id)).rejects.toThrow(/409.*being cancelled/);
+    read.release();
+    await cancelling;
+
+    expect((await api.getTicket(first.id)).state).toBe('cancelled');
+    expect(github.pulls('acme', 'widgets').find((pr) => pr.number === prNumber)).toMatchObject({ state: 'closed', merged: false });
+  });
+
+  it('closes the PR again when it is reopened while the cancellation runs', async () => {
+    const { draftId, first, prNumber } = await closedPrHandback();
+
+    const read = releaseInTeardown(github.holdGetPullRequest('acme', 'widgets', prNumber));
+    const cancelling = api.cancelPlan(draftId);
+    await read.arrived; // sees the PR closed, so there is nothing to close yet
+    await github.reopenPullRequest('acme', 'widgets', prNumber); // a Retry's reopen already under way
+    read.release();
+    await cancelling;
+
+    expect((await api.getTicket(first.id)).state).toBe('cancelled');
+    const pr = github.pulls('acme', 'widgets').find((pr) => pr.number === prNumber)!;
+    expect(pr).toMatchObject({ state: 'closed', merged: false });
+    expect(pr.comments.filter((comment) => /plan.*cancelled/i.test(comment))).toHaveLength(1);
+  });
+
+  it('leaves a cancellation with no saved PR number to the first poll after a restart', async () => {
+    const widgets = await addRepo('widgets');
+    const ticket = await register(widgets, 7, { door: 'one-way', labels: ['door:one-way'] });
+    await reached(ticket.id, (t) => t.state === 'awaiting-merge');
+    const { prNumber } = await api.getTicket(ticket.id);
+    await stopEvents();
+    await server.close();
+    // As if the server died creating the draft PR, just after the cancellation started.
+    github.closeIssue('acme', 'widgets', 7);
+    const db = new DatabaseSync(join(root, 'data', 't3o.db'));
+    try {
+      db.prepare('UPDATE tickets SET state = ?, pr_number = NULL, cancellation = ? WHERE id = ?')
+        .run('running', JSON.stringify({ from: 'running', reason: 'issue' }), ticket.id);
+    } finally {
+      db.close();
+    }
+
+    await startServer();
+    await poll();
+    await reached(ticket.id, (t) => t.state === 'cancelled');
+    expect(await api.getTicket(ticket.id)).toMatchObject({ state: 'cancelled', prNumber });
+    expect(github.pulls('acme', 'widgets').find((pr) => pr.number === prNumber)).toMatchObject({
+      state: 'closed', comments: expect.arrayContaining([expect.stringMatching(/issue was closed/i)]),
+    });
+  });
+
+  it('closes the Spec after its last Ticket merges', async () => {
+    const { spec, tickets: [first, second, third] } = await approveGreetingsPlan();
+    for (const ticket of [first!, second!, third!]) await reached(ticket.id, (t) => t.state === 'awaiting-merge');
+    for (const ticket of [first!, second!]) {
+      github.mergeOnGitHub('acme', 'widgets', (await api.getTicket(ticket.id)).prNumber!);
+    }
+    await poll();
+    expect((await github.getIssue('acme', 'widgets', spec!.number)).state).toBe('open');
+
+    github.mergeOnGitHub('acme', 'widgets', (await api.getTicket(third!.id)).prNumber!);
+    await poll();
+    await reached(third!.id, (t) => t.state === 'merged');
+    expect((await github.getIssue('acme', 'widgets', spec!.number)).state).toBe('closed');
+  });
 
   it('marks a Ticket Merged within one poll of its PR being merged on GitHub', async () => {
     const widgets = await addRepo('widgets');
@@ -604,6 +907,44 @@ describe('following GitHub by polling', () => {
     }
     expect(detail.state).toBe('merged');
     expect(github.calls.filter((call) => call.method === 'mergePullRequest')).toEqual([]);
+  });
+
+  it('never auto-merges once the Ticket issue is closed, and cancels at the next poll', async () => {
+    const widgets = await addRepo('widgets');
+    const ticket = await register(widgets, 7, { holdReview: true });
+    while (!reviewStarted('widgets', 7)) await settle();
+    const { prNumber } = await api.getTicket(ticket.id);
+
+    github.closeIssue('acme', 'widgets', 7);
+    releaseReview('widgets', 7); // approves before any poll sees the closed issue
+    await reached(ticket.id, (t) => t.state === 'awaiting-merge');
+    expect(github.calls.filter((call) => call.method === 'mergePullRequest')).toEqual([]);
+
+    await poll();
+    expect((await api.getTicket(ticket.id)).state).toBe('cancelled');
+    expect(github.pulls('acme', 'widgets').find((pr) => pr.number === prNumber)).toMatchObject({ merged: false });
+  });
+
+  it('keeps a Ticket Cancelled when its pull request merges on GitHub afterwards', async () => {
+    const widgets = await addRepo('widgets');
+    const ticket = await register(widgets, 7, { door: 'one-way', labels: ['door:one-way'] });
+    await reached(ticket.id, (t) => t.state === 'awaiting-merge');
+    const { prNumber } = await api.getTicket(ticket.id);
+
+    github.closeIssue('acme', 'widgets', 7);
+    await poll();
+    expect((await api.getTicket(ticket.id)).state).toBe('cancelled');
+    expect(github.pulls('acme', 'widgets').find((pr) => pr.number === prNumber)).toMatchObject({
+      state: 'closed', comments: expect.arrayContaining([expect.stringMatching(/issue was closed/i)]),
+    });
+
+    // Someone reopens and merges it by hand.
+    await github.reopenPullRequest('acme', 'widgets', prNumber!);
+    github.mergeOnGitHub('acme', 'widgets', prNumber!);
+    await poll();
+    await restart();
+    await poll();
+    expect((await api.getTicket(ticket.id)).state).toBe('cancelled');
   });
 
   it('rechecks merge eligibility after an older one-way read settles, without another repo change', async () => {

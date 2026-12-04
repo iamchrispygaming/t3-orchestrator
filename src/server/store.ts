@@ -165,6 +165,7 @@ const migrations: string[] = [
   // A rejection's minimum backoff: the consecutive rejections and when the hold ends.
   `ALTER TABLE quota_readings ADD COLUMN rejection_streak INTEGER;
    ALTER TABLE quota_readings ADD COLUMN backoff_until TEXT;`,
+  `ALTER TABLE tickets ADD COLUMN cancellation TEXT;`,
 ];
 
 // Run outcomes that are not failures: the next Run's instructions skip past them
@@ -179,7 +180,7 @@ export type StoredApprovedPlan = { id: number; repoId: number; approvedAt: strin
 
 export type NewTicket = Omit<
   StoredTicket,
-  'id' | 'repo' | 'prNumber' | 'handbackReason' | 'publishedHead' | 'pausedFrom' | 'quotaHold' | 'fixUp' | 'reviewContext'
+  'id' | 'repo' | 'prNumber' | 'handbackReason' | 'publishedHead' | 'pausedFrom' | 'quotaHold' | 'fixUp' | 'reviewContext' | 'cancellation'
 > & {
   planId: number;
   planPosition: number;
@@ -199,6 +200,11 @@ export type QuotaHold = 'same-tier' | 'restart' | 'override' | 'override-same-ti
 
 type FixUp = { head: string; findings: string };
 
+// A cancellation that has started: the state it started from (a Handback or
+// Taken-over Ticket keeps its folders) and why, for the PR comment. It stays
+// once the Ticket is Cancelled; a merge observed meanwhile clears it.
+export type Cancellation = { from: TicketState; reason: 'issue' | 'plan' };
+
 export type ReviewContext = {
   tier: ModelTier;
   runDoor: Door | 'unclear';
@@ -214,6 +220,7 @@ export type StoredTicket = Ticket & {
   quotaHold: QuotaHold | null;
   fixUp: FixUp | null;
   reviewContext: ReviewContext | null;
+  cancellation: Cancellation | null;
 };
 
 // One Run's or Review's usage, with its Cost when it could be priced.
@@ -440,7 +447,7 @@ export class Store {
     const rows = this.db
       .prepare(
         `${SELECT_TICKETS} LEFT JOIN approved_plans p ON p.id = t.plan_id
-         WHERE t.state = 'ready' AND r.removing_since IS NULL AND r.removed_at IS NULL -- no work on a repo being removed
+         WHERE t.state = 'ready' AND t.cancellation IS NULL AND r.removing_since IS NULL AND r.removed_at IS NULL -- no work on a repo being removed
          ORDER BY p.approved_at, p.id, t.plan_position, t.id`,
       )
       .all() as Row[];
@@ -488,6 +495,17 @@ export class Store {
     return (this.db.prepare(`${SELECT_TICKETS} WHERE t.repo_id = ? ORDER BY t.id`).all(repoId) as Row[]).map(toTicket);
   }
 
+  listTicketsOfPlan(planId: number): StoredTicket[] {
+    return (this.db.prepare(`${SELECT_TICKETS} WHERE t.plan_id = ? ORDER BY t.id`).all(planId) as Row[]).map(toTicket);
+  }
+
+  planForTicket(ticketId: number): StoredPlan | undefined {
+    const row = this.db.prepare(
+      'SELECT p.* FROM plans p JOIN tickets t ON t.plan_id = p.approved_plan_id WHERE t.id = ?',
+    ).get(ticketId) as Row | undefined;
+    return row && toPlan(row);
+  }
+
   updateTicket(
     id: number,
     change: {
@@ -500,6 +518,7 @@ export class Store {
       pausedFrom?: TicketState | null;
       quotaHold?: QuotaHold | null;
       fixUp?: FixUp | null;
+      cancellation?: Cancellation | null;
     },
   ): void {
     if (change.state !== undefined) {
@@ -507,6 +526,9 @@ export class Store {
     }
     if (change.pausedFrom !== undefined) this.db.prepare('UPDATE tickets SET paused_from = ? WHERE id = ?').run(change.pausedFrom, id);
     if (change.quotaHold !== undefined) this.db.prepare('UPDATE tickets SET quota_hold = ? WHERE id = ?').run(change.quotaHold, id);
+    if (change.cancellation !== undefined) {
+      this.db.prepare('UPDATE tickets SET cancellation = ? WHERE id = ?').run(change.cancellation && JSON.stringify(change.cancellation), id);
+    }
     if (change.fixUp !== undefined) {
       this.db.prepare('UPDATE tickets SET fix_up = ? WHERE id = ?').run(change.fixUp && JSON.stringify(change.fixUp), id);
     }
@@ -542,11 +564,14 @@ export class Store {
   }
 
   // Merged (or, later, cancelled): the Ticket's work is over, from `at`.
-  finishTicket(id: number, state: Extract<TicketState, 'merged'>, at: Date): void {
+  // A Merged Ticket's cancellation mark is cleared: the merge won. A Cancelled one keeps
+  // it, which says where it was cancelled from.
+  finishTicket(id: number, state: Extract<TicketState, 'merged' | 'cancelled'>, at: Date): void {
     this.db.prepare(
-      `UPDATE tickets SET state = ?, finished_at = ?, review_context = NULL, handback_reason = NULL, fix_up = NULL
+      `UPDATE tickets SET state = ?, finished_at = ?, review_context = NULL, handback_reason = NULL, fix_up = NULL,
+         quota_hold = NULL, paused_from = NULL, cancellation = CASE WHEN ? = 'merged' THEN NULL ELSE cancellation END
        WHERE id = ?`,
-    ).run(state, at.toISOString(), id);
+    ).run(state, at.toISOString(), state, id);
   }
 
   // Finished Tickets whose finish is at or before `cutoff` and whose Run logs are still kept.
@@ -687,7 +712,7 @@ export class Store {
 
   reviewingTickets(): StoredTicket[] {
     const rows = this.db.prepare(
-      `${SELECT_TICKETS} WHERE t.state = 'reviewing' AND r.removing_since IS NULL AND r.removed_at IS NULL ORDER BY t.id`,
+      `${SELECT_TICKETS} WHERE t.state = 'reviewing' AND t.cancellation IS NULL AND r.removing_since IS NULL AND r.removed_at IS NULL ORDER BY t.id`,
     ).all() as Row[];
     return rows.map(toTicket);
   }
@@ -867,5 +892,6 @@ function toTicket(row: Row): StoredTicket {
     quotaHold: row.quota_hold == null ? null : (String(row.quota_hold) as QuotaHold),
     fixUp: row.fix_up == null ? null : (JSON.parse(String(row.fix_up)) as FixUp),
     reviewContext: row.review_context == null ? null : (JSON.parse(String(row.review_context)) as ReviewContext),
+    cancellation: row.cancellation == null ? null : (JSON.parse(String(row.cancellation)) as Cancellation),
   };
 }

@@ -101,6 +101,17 @@ export function TicketDrawer({ ticket, onClose }: { ticket: Ticket; onClose: () 
           <p className="text-sm text-amber-300">Review couldn't run</p>
         )}
         <HandbackActions key={ticket.id} ticket={ticket} takeover={detail?.takeover} />
+        {ticket.state === 'cancelled' && detail?.keptFolders && (
+          <section>
+            <p className="mb-1.5 text-sm text-zinc-300">
+              Cancelled, but its folders were kept: they may hold your uncommitted work. Delete them by hand when done.
+            </p>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
+              <dt className="text-mute">Worktree</dt><dd className="break-all font-mono">{detail.keptFolders.worktree}</dd>
+              <dt className="text-mute">Scratch</dt><dd className="break-all font-mono">{detail.keptFolders.scratch}</dd>
+            </dl>
+          </section>
+        )}
         <section>
           <h3 className="mb-1.5 text-xs font-semibold tracking-wider text-dim uppercase">Runs</h3>
           {detail?.runs.length ? (

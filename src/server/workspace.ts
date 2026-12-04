@@ -65,6 +65,22 @@ export class RepoWorkspace {
     };
   }
 
+  // Deletes the Ticket's worktree, scratch and Review folders; its branch stays in the clone.
+  removeTicket(issueNumber: number): Promise<void> {
+    return serially(this.gitDir, async () => {
+      const { worktree, scratch } = this.ticketFolders(issueNumber);
+      const paths = [worktree, scratch, join(this.root, 'review', String(issueNumber)),
+        join(this.root, 'scratch', `review-${issueNumber}`)];
+      // Check every path before deleting any: a link anywhere leaves all of them in place.
+      for (const path of [...paths, join(this.gitDir, 'worktrees')]) assertDataPath(this.dataFolder, path);
+      for (const path of paths) {
+        assertDataPath(this.dataFolder, path);
+        await rm(path, { recursive: true, force: true, maxRetries: 5 });
+      }
+      if (existsSync(this.gitDir)) await git(this.gitDir, 'worktree', 'prune');
+    });
+  }
+
   // First dispatch can reuse a prepared checkout. Escalation resets to the latest
   // default branch once Routing confirms the reserved Agent can still start.
   prepareTicket(
@@ -142,20 +158,6 @@ export class RepoWorkspace {
         await rm(scratch, { recursive: true, force: true });
       });
     }
-  }
-
-  // Deletes the Ticket's worktree and scratch folder; its branch stays in the clone.
-  removeTicket(issueNumber: number): Promise<void> {
-    return serially(this.gitDir, async () => {
-      const { worktree, scratch } = this.ticketFolders(issueNumber);
-      assertDataPath(this.dataFolder, worktree);
-      assertDataPath(this.dataFolder, scratch);
-      assertDataPath(this.dataFolder, join(this.gitDir, 'worktrees'));
-      await rm(worktree, { recursive: true, force: true, maxRetries: 5 });
-      assertDataPath(this.dataFolder, scratch);
-      await rm(scratch, { recursive: true, force: true, maxRetries: 5 });
-      await git(this.gitDir, 'worktree', 'prune');
-    });
   }
 
   // A fresh detached checkout of the latest default branch for a Planner session to read.
