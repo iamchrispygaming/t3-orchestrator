@@ -6,9 +6,11 @@ import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import type { z } from 'zod';
 import {
+  activityQuerySchema,
   addTargetRepoRequestSchema,
   agentSchema,
   editPlanDraftRequestSchema,
+  homeQuerySchema,
   listTicketsQuerySchema,
   registerApprovedPlanRequestSchema,
   registerTicketRequestSchema,
@@ -22,6 +24,7 @@ import {
   updateSettingsRequestSchema,
   type TicketDetail,
 } from '../shared/api.ts';
+import { activityFeed, home } from './activity.ts';
 import type { AgentRunner, RunEvent } from './agent-runner.ts';
 import { systemClock, type Clock } from './clock.ts';
 import { dataFolderSize, resolveDataFolder } from './data-folder.ts';
@@ -293,6 +296,19 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
   app.delete('/api/plans/:id', async (c) => {
     await planner.discard(Number(c.req.param('id')));
     return c.json({ discarded: true });
+  });
+
+  // Since you last looked: `since` comes from the browser, which remembers when the user last looked.
+  app.get('/api/home', (c) => {
+    const query = homeQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ error: query.error.message }, 400);
+    return c.json(home(store.activityRecords(), query.data.since ?? null));
+  });
+
+  app.get('/api/activity', (c) => {
+    const query = activityQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ error: query.error.message }, 400);
+    return c.json(activityFeed(store.activityRecords(), query.data));
   });
 
   app.get('/api/events', (c) =>
