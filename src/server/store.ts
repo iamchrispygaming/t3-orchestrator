@@ -854,7 +854,52 @@ export class Store {
       .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
       .run(key, JSON.stringify(value));
   }
+
+  // Everything Home and the Activity feed are derived from, on Target Repos the
+  // user has not removed, each list in the order it was recorded.
+  activityRecords(): ActivityRecords {
+    const live = 'r.removed_at IS NULL';
+    const tickets = (this.db.prepare(`${SELECT_TICKETS} WHERE ${live} ORDER BY t.id`).all() as Row[]).map((row) => ({
+      ...toTicket(row),
+      planId: row.plan_id == null ? null : Number(row.plan_id),
+      finishedAt: row.finished_at == null ? null : String(row.finished_at),
+    }));
+    const history = (table: 'runs' | 'reviews') => this.db.prepare(
+      `SELECT x.* FROM ${table} x JOIN tickets t ON t.id = x.ticket_id JOIN target_repos r ON r.id = t.repo_id
+       WHERE ${live} ORDER BY x.id`,
+    ).all() as Row[];
+    const runs = history('runs').map((r) => ({
+      ticketId: Number(r.ticket_id),
+      tier: JSON.parse(String(r.tier)) as ModelTier,
+      endedAt: r.ended_at == null ? null : String(r.ended_at),
+      outcome: (r.outcome ?? null) as RunOutcomeKind | null,
+      reason: r.reason == null ? null : String(r.reason),
+    }));
+    const reviews = history('reviews').map((r) => ({
+      ticketId: Number(r.ticket_id),
+      tier: JSON.parse(String(r.tier)) as ModelTier,
+      endedAt: r.ended_at == null ? null : String(r.ended_at),
+      verdict: (r.verdict ?? null) as ReviewRecord['verdict'],
+      findings: r.findings == null ? null : String(r.findings),
+    }));
+    const plans = (this.db.prepare(
+      `SELECT p.*, r.owner || '/' || r.name AS repo FROM plans p JOIN target_repos r ON r.id = p.repo_id WHERE ${live} ORDER BY p.id`,
+    ).all() as Row[]).map((row) => ({ ...toPlan(row), repo: String(row.repo), messages: this.listPlanMessages(Number(row.id)) }));
+    const approvedPlans = (this.db.prepare(
+      `SELECT a.*, r.owner || '/' || r.name AS repo FROM approved_plans a JOIN target_repos r ON r.id = a.repo_id
+       WHERE ${live} ORDER BY a.id`,
+    ).all() as Row[]).map((row) => ({ id: Number(row.id), repo: String(row.repo), approvedAt: String(row.approved_at) }));
+    return { tickets, runs, reviews, plans, approvedPlans };
+  }
 }
+
+export type ActivityRecords = {
+  tickets: (StoredTicket & { planId: number | null; finishedAt: string | null })[];
+  runs: { ticketId: number; tier: ModelTier; endedAt: string | null; outcome: RunOutcomeKind | null; reason: string | null }[];
+  reviews: { ticketId: number; tier: ModelTier; endedAt: string | null; verdict: ReviewRecord['verdict']; findings: string | null }[];
+  plans: (StoredPlan & { repo: string; messages: PlanMessage[] })[];
+  approvedPlans: { id: number; repo: string; approvedAt: string }[];
+};
 
 function toPlan(row: Row): StoredPlan {
   return {
