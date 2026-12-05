@@ -76,6 +76,8 @@ const RETRY_BACKOFF_CAP_MS = 15 * 60_000;
 const retryDelay = (attempts: number) => Math.min(RETRY_BACKOFF_MS * 2 ** (attempts - 1), RETRY_BACKOFF_CAP_MS);
 const HEAD_MOVED = 'The pull request changed on GitHub after the Run published its commits.';
 const PR_CLOSED = 'The pull request was closed without merging.';
+const retargeted = (base: string, defaultBranch: string) =>
+  `The pull request now targets ${base}, not ${defaultBranch}; the Orchestrator won't merge it there.`;
 const RUN_STOPPED = 'The user stopped the Run.';
 const CI_TIMEOUT = "CI didn't finish.";
 
@@ -398,8 +400,10 @@ export class Engine {
     const ticket = store.getTicket(id);
     if (!ticket) throw new NotFound(`no Ticket ${id}`);
     if (ticket.state !== 'paused') throw new Refused(`Ticket ${id} is not Paused`);
+    // A repeated Resume keeps the override it already gave, and how the Run starts.
     const quotaHold = ticket.quotaHold === 'same-tier' ? 'override-same-tier'
       : ticket.quotaHold === 'restart' ? 'override-restart'
+      : ticket.quotaHold === 'override-same-tier' || ticket.quotaHold === 'override-restart' ? ticket.quotaHold
       : 'override';
     store.updateTicket(id, { state: ticket.pausedFrom ?? 'ready', pausedFrom: null, quotaHold });
     this.emit(id);
@@ -516,6 +520,95 @@ export class Engine {
   ticket(id: number): Ticket | undefined {
     const ticket = this.deps.store.getTicket(id);
     return ticket && publicTicket(ticket);
+  }
+
+  // The user merges from the dashboard: only the head the Orchestrator published,
+  // with the repo's allowed method. It counts as a merge decision, so a cancellation
+  // waits for it and no auto-merge decision runs meanwhile.
+  async mergeTicket(id: number): Promise<Ticket> {
+    await this.atMergeCheckpoint(id);
+    const merging = this.mergeAtCheckpoint(id);
+    const settled = merging.then(() => undefined, () => undefined);
+    this.decidingMerge.set(id, settled);
+    try {
+      await merging;
+    } finally {
+      if (this.decidingMerge.get(id) === settled) this.decidingMerge.delete(id);
+    }
+    return publicTicket(this.deps.store.getTicket(id)!);
+  }
+
+  private async mergeAtCheckpoint(id: number): Promise<void> {
+    const { store, github } = this.deps;
+    const ticket = store.getTicket(id)!;
+    const repo = store.getTargetRepo(ticket.repoId)!;
+    const { prNumber, publishedHead } = ticket;
+    if (prNumber === null || !publishedHead) throw new Refused(`Ticket ${id} has no published pull request`);
+    // The PR is read after the policy, as for an automatic merge, so a retarget during
+    // the policy read is still seen.
+    const { method } = await github.getMergePolicy(repo.owner, repo.name, repo.defaultBranch);
+    const pr = await github.getPullRequest(repo.owner, repo.name, prNumber);
+    // Anything may have moved the Ticket on during those reads.
+    const current = store.getTicket(id)!;
+    if (current.state !== 'awaiting-merge' || frozen(current) || this.cancelling.has(id)) {
+      throw new Refused(`Ticket ${id} is no longer Awaiting merge`);
+    }
+    if (pr.state !== 'open') {
+      await this.observePullState(current, pr.state);
+      return;
+    }
+    // As with an automatic merge, a retargeted base or moved head is a Handback: the
+    // policy read and the merge both assume the repo's default branch.
+    if (pr.base !== repo.defaultBranch) {
+      this.handBack(id, retargeted(pr.base, repo.defaultBranch));
+      return;
+    }
+    if (pr.head !== publishedHead) {
+      this.handBack(id, HEAD_MOVED);
+      return;
+    }
+    if (!method) throw new Refused(`${repo.owner}/${repo.name} allows no merge method the Orchestrator can use`);
+    try {
+      await github.mergePullRequest(repo.owner, repo.name, prNumber, method, publishedHead);
+    } catch (error) {
+      if (!(error instanceof PullRequestHeadChanged)) throw error;
+      if (store.getTicket(id)!.state === 'awaiting-merge') this.handBack(id, HEAD_MOVED);
+      return;
+    }
+    await this.merged(store.getTicket(id)!);
+  }
+
+  // "Request changes": a same-tier Run continues the published branch with the
+  // user's feedback. Its success gets a fresh Review; its failure is a Handback.
+  async requestChanges(id: number, feedback: string): Promise<Ticket> {
+    const ticket = await this.atMergeCheckpoint(id);
+    const { store } = this.deps;
+    const head = ticket.publishedHead;
+    if (ticket.prNumber === null || !head) throw new Refused(`Ticket ${id} has no published pull request`);
+    this.pendingMerges.delete(id);
+    store.transaction(() => store.updateTicket(id, {
+      state: 'ready', fixUp: { head, findings: feedback, requested: true },
+    }));
+    this.emit(id);
+    this.schedule();
+    return publicTicket(store.getTicket(id)!);
+  }
+
+  // The user acts only on a Ticket Awaiting merge that no cancellation has started
+  // on, once any merge decision in flight has finished.
+  private async atMergeCheckpoint(id: number): Promise<StoredTicket> {
+    const { store } = this.deps;
+    if (!store.getTicket(id)) throw new NotFound(`no Ticket ${id}`);
+    for (let deciding = this.decidingMerge.get(id); deciding; deciding = this.decidingMerge.get(id)) {
+      await deciding.catch(() => undefined);
+    }
+    const ticket = store.getTicket(id)!;
+    if (ticket.cancellation || this.cancelling.has(id)) throw new Refused(`Ticket ${id} is being cancelled`);
+    if (ticket.state !== 'awaiting-merge') throw new Refused(`Ticket ${id} is not Awaiting merge`);
+    if (!store.getTargetRepo(ticket.repoId) || store.isTargetRepoRemoving(ticket.repoId)) {
+      throw new Refused('The Target Repo was removed');
+    }
+    return ticket;
   }
 
   takeoverLocation(id: number) {
@@ -1321,7 +1414,7 @@ export class Engine {
       }
       // A retargeted base or moved head is a Handback, whatever the door says.
       if (pr.base !== repo.defaultBranch) {
-        this.handBack(id, `The pull request now targets ${pr.base}, not ${repo.defaultBranch}; the Orchestrator won't merge it there.`);
+        this.handBack(id, retargeted(pr.base, repo.defaultBranch));
         return;
       }
       if (pr.head !== head) {
@@ -1644,7 +1737,8 @@ export class Engine {
   // quota limit; then the other Agent's next more capable tier on the Ladder. None
   // that can start (that Agent is near its limit too, or there is no tier above): Paused.
   // An interrupted Run waits for its own Agent and reruns at the same tier.
-  // A tier of an Agent that isn't connected moves up to a connected Agent's tier first.
+  // A tier of an Agent that isn't connected moves up to a connected Agent's tier first,
+  // except a Request changes Run's, which waits for its own Agent.
   private route(ticket: StoredTicket): ModelTier | undefined {
     return this.routeWith(ticket, (agent) => !this.quota.nearLimit(agent, `run:${ticket.id}`));
   }
@@ -1653,6 +1747,8 @@ export class Engine {
   private routeWith(ticket: StoredTicket, admits: (agent: Agent) => boolean): ModelTier | undefined {
     const ladder = this.routingLadder();
     const agents = this.deps.agentRunner.agents;
+    // Request changes runs at the authoring tier: while its Agent isn't connected it waits.
+    if (ticket.fixUp?.requested && !agents.includes(ticket.tier.agent)) return undefined;
     const own = connectedTier(ladder, ticket.tier, agents);
     if (!own) return undefined;
     if (ticket.quotaHold === 'override' || ticket.quotaHold === 'override-same-tier' ||
@@ -1852,14 +1948,20 @@ export class Engine {
         this.schedule();
         return;
       case 'failed':
-        this.escalate(id, end.outcome, end.reason);
+        if (ticket.fixUp?.requested) {
+          this.handBack(id, `The Request changes Run failed (${end.outcome}): ${end.reason}`);
+        } else {
+          this.escalate(id, end.outcome, end.reason);
+        }
         return;
       case 'handback':
         this.handBack(id, end.reason);
         return;
       case 'succeeded': {
         const current = store.getTicket(id)!;
-        if (!store.repoSettings(repo.id).advisoryReview && mostCautious(current.door, end.run.door) === 'one-way') {
+        // Requested changes always get a fresh Review, whatever the advisory switch says.
+        if (!ticket.fixUp?.requested && !store.repoSettings(repo.id).advisoryReview &&
+            mostCautious(current.door, end.run.door) === 'one-way') {
           this.awaitMerge(current, 'Awaiting merge');
           return;
         }
@@ -1988,7 +2090,9 @@ export class Engine {
         }
       }
       if (frozen(store.getTicket(id)!)) return { kind: 'not-a-failure' };
-      const instructions = fixUp
+      const instructions = fixUp?.requested
+        ? `${runInstructions(ticket, null)}\n\n## Requested changes\n\nThe user asked for these changes before merging:\n\n${fixUp.findings}\n\nMake them on the current branch and commit them.`
+        : fixUp
         ? `${runInstructions(ticket, null)}\n\n## Review feedback\n\n${fixUp.findings}\n\nAddress these findings on the current branch and commit the fix.`
         : runInstructions(ticket, store.lastFailureNote(id));
       runId = store.transaction(() => {
@@ -2103,9 +2207,12 @@ export class Engine {
         return { kind: 'handback', reason: `The Agent needs a permission: ${run.reason}` };
       }
       // A continuation keeps earlier commits, but those cannot satisfy this Run's success check.
-      const runCommits = priorHead === undefined
+      // Request changes counts from the head the user asked at: an attempt that published
+      // the fix before a GitHub error cut it short leaves its retry nothing to add.
+      const since = fixUp?.requested ? fixUp.head : priorHead;
+      const runCommits = since === undefined
         ? commits
-        : await workspace.commitsAhead(ticket.branch, repo.defaultBranch, priorHead);
+        : await workspace.commitsAhead(ticket.branch, repo.defaultBranch, since);
       if (runCommits === 0 || prNumber === null || head === undefined) {
         return fail('no-commits', 'the Run made no commits', { agentReason: run.reason });
       }
@@ -2227,7 +2334,9 @@ export class Engine {
     const { head, runDoor, runId, prNumber, tier } = context;
     const workspace = new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name);
     const { runTimeLimitMinutes } = this.settings();
-    const afterFixUp = ticket.fixUp !== null;
+    // A Review after a Request changes Run is a fresh one: its first "changes needed"
+    // gets a fix-up Run, as after any first Run.
+    const afterFixUp = ticket.fixUp !== null && !ticket.fixUp.requested;
     const signal = AbortSignal.any([this.stopping.signal, workSignal]);
 
     store.beginReview(id, context);

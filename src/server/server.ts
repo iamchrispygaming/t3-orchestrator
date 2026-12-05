@@ -16,6 +16,7 @@ import {
   replyToPlanRequestSchema,
   settingsSchema,
   systemStatusSchema,
+  requestChangesRequestSchema,
   retryTicketRequestSchema,
   startPlanRequestSchema,
   amendPlanRequestSchema,
@@ -234,6 +235,12 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
   app.post('/api/tickets/:id/resume', (c) => c.json(engine.resumeTicket(Number(c.req.param('id')))));
   app.post('/api/tickets/:id/stop', async (c) => c.json(await engine.stopTicket(Number(c.req.param('id')))));
   app.post('/api/tickets/:id/take-over', async (c) => c.json(await engine.takeOverTicket(Number(c.req.param('id')))));
+  app.post('/api/tickets/:id/merge', async (c) => c.json(await engine.mergeTicket(Number(c.req.param('id')))));
+  app.post('/api/tickets/:id/request-changes', async (c) => {
+    const req = await parseBody(c, requestChangesRequestSchema);
+    if (!req.success) return c.json({ error: req.error.message }, 400);
+    return c.json(await engine.requestChanges(Number(c.req.param('id')), req.data.feedback));
+  });
   app.post('/api/tickets/:id/retry', async (c) => {
     const req = await parseBody(c, retryTicketRequestSchema);
     if (!req.success) return c.json({ error: req.error.message }, 400);

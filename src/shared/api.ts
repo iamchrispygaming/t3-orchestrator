@@ -82,6 +82,9 @@ export const ticketSchema = z.object({
 export type Ticket = z.infer<typeof ticketSchema>;
 
 export const retryTicketRequestSchema = z.object({ tier: modelTierSchema });
+// "Request changes" from Awaiting merge: the user's written feedback for a same-tier Run.
+export const requestChangesRequestSchema = z.object({ feedback: z.string().trim().min(1) });
+export type RequestChangesRequest = z.infer<typeof requestChangesRequestSchema>;
 export const takeoverSchema = z.object({ worktree: z.string(), branch: z.string() });
 
 const issueRefSchema = z.object({ owner: z.string(), name: z.string(), number: z.number().int().positive() });

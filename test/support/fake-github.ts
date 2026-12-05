@@ -184,6 +184,12 @@ export class FakeGitHub implements GitHub {
     this.merge(owner, name, this.openPull(owner, name, number), 'squash');
   }
 
+  // The user leaves a review comment on the PR on GitHub.
+  reviewOnGitHub(owner: string, name: string, number: number, body: string): void {
+    this.pull(owner, name, number).comments.push(body);
+    this.repo(owner, name).version++;
+  }
+
   // The repo's allowed merge method and whether branch protection asks for a human review.
   setMergePolicy(owner: string, name: string, policy: Omit<MergePolicy, 'requiredChecks' | 'strict'> & Partial<MergePolicy>): void {
     this.repo(owner, name).mergePolicy = { requiredChecks: [], strict: false, ...policy };

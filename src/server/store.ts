@@ -209,7 +209,10 @@ const SELECT_TICKETS = `SELECT t.*, r.owner || '/' || r.name AS repo
 // A manual resume overrides the wait.
 export type QuotaHold = 'same-tier' | 'restart' | 'override' | 'override-same-tier' | 'override-restart';
 
-type FixUp = { head: string; findings: string };
+// A Run that continues the published branch: a Review fix-up (`findings` are the
+// Review's), or, with `requested`, the user's Request changes (`findings` are their
+// feedback; its failure is a Handback, not an Escalation).
+type FixUp = { head: string; findings: string; requested?: true };
 
 // A cancellation that has started: the state it started from (a Handback or
 // Taken-over Ticket keeps its folders) and why, for the PR comment. It stays
