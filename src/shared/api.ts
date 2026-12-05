@@ -370,3 +370,94 @@ export const serverEventSchema = z.discriminatedUnion('type', [
 export type ServerEvent = z.infer<typeof serverEventSchema>;
 
 export const errorResponseSchema = z.object({ error: z.string() });
+
+// Activity: what happened, derived from the Ticket, Run, Review and Plan records.
+// A filter keeps the events of one kind, or (You) every event the user caused.
+export const activityFilterSchema = z.enum(['auto-merged', 'handbacks', 'escalations', 'reviews', 'planner', 'you']);
+export type ActivityFilter = z.infer<typeof activityFilterSchema>;
+
+// merged: merged by the user (at the merge Checkpoint or on GitHub), not auto-merged.
+// queued: Tickets registered by hand, approved on registration.
+export const activityKindSchema = z.enum([
+  'auto-merged', 'merged', 'handback', 'escalation', 'review', 'run', 'planner', 'queued',
+]);
+export type ActivityKind = z.infer<typeof activityKindSchema>;
+
+export const activityActorSchema = z.enum(['you', 'planner', 'orchestrator', 'claude', 'codex']);
+export type ActivityActor = z.infer<typeof activityActorSchema>;
+
+export const activityEventSchema = z.object({
+  at: z.iso.datetime(),
+  kind: activityKindSchema,
+  actor: activityActorSchema,
+  title: z.string(),
+  detail: z.string().nullable(),
+  repo: z.string(),
+  ticketId: z.number().int().optional(),
+  planId: z.number().int().optional(),
+});
+export type ActivityEvent = z.infer<typeof activityEventSchema>;
+
+// An IANA time zone, such as Europe/Berlin: the days are the user's days.
+const timeZoneSchema = z.string().refine((zone) => {
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}, 'not a time zone');
+
+export const activityQuerySchema = z.object({
+  filter: activityFilterSchema.optional(),
+  timeZone: timeZoneSchema.optional(), // UTC when absent
+  limit: z.coerce.number<number | string>().int().min(1).max(2000).optional(), // the newest events kept, 500 when absent
+});
+export type ActivityQuery = z.infer<typeof activityQuerySchema>;
+
+// Newest day first, newest event first within a day.
+export const activityFeedSchema = z.object({
+  days: z.array(z.object({ day: z.iso.date(), events: z.array(activityEventSchema) })),
+});
+export type ActivityFeed = z.infer<typeof activityFeedSchema>;
+
+// Home: "Since you last looked". `since` is when the user last looked (the browser
+// remembers it); without one, everything on record counts as new.
+export const homeQuerySchema = z.object({ since: z.iso.datetime().optional() });
+export type HomeQuery = z.infer<typeof homeQuerySchema>;
+
+const actionTargetSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('ticket'), ticketId: z.number().int() }),
+  z.object({ type: z.literal('plan'), planId: z.number().int() }),
+  z.object({ type: z.literal('pull-request'), url: z.url() }),
+]);
+
+export const yourTurnItemSchema = z.object({
+  kind: z.enum(['handback', 'awaiting-merge', 'planner-question', 'plan-ready', 'planner-stopped']),
+  title: z.string(),
+  detail: z.string(),
+  repo: z.string(),
+  at: z.iso.datetime().nullable(), // when it became the user's turn, as far as the records tell
+  new: z.boolean(), // it became the user's turn after `since`
+  action: z.object({ label: z.string(), target: actionTargetSchema }),
+});
+export type YourTurnItem = z.infer<typeof yourTurnItemSchema>;
+
+export const homeSchema = z.object({
+  since: z.iso.datetime().nullable(),
+  headline: z.string(),
+  yourTurn: z.array(yourTurnItemSchema), // oldest first
+  doneWithoutYou: z.array(activityEventSchema), // auto-merged since `since`, newest first
+  stillGoing: z.object({
+    tickets: z.array(z.object({
+      ticketId: z.number().int(),
+      repo: z.string(),
+      issueNumber: z.number().int(),
+      title: z.string(),
+      state: ticketStateSchema,
+      tier: modelTierSchema,
+    })),
+    plans: z.array(z.object({ planId: z.number().int(), repo: z.string(), title: z.string(), status: planStatusSchema })),
+  }),
+});
+export type Home = z.infer<typeof homeSchema>;

@@ -74,6 +74,8 @@ const MERGE_RECHECK_MS = 30_000;
 const RETRY_BACKOFF_MS = 60_000;
 const RETRY_BACKOFF_CAP_MS = 15 * 60_000;
 const retryDelay = (attempts: number) => Math.min(RETRY_BACKOFF_MS * 2 ** (attempts - 1), RETRY_BACKOFF_CAP_MS);
+// Run outcomes that are themselves a Handback (Activity shows them through the Run).
+const HANDBACK_RUN_OUTCOMES: ReadonlySet<RunOutcomeKind> = new Set<RunOutcomeKind>(['stopped', 'needs-permission', 'ci-timed-out']);
 const HEAD_MOVED = 'The pull request changed on GitHub after the Run published its commits.';
 const PR_CLOSED = 'The pull request was closed without merging.';
 const retargeted = (base: string, defaultBranch: string) =>
@@ -290,6 +292,8 @@ export class Engine {
   private labelObservations = new Map<number, number>();
   // Approved merges waiting on the planned door or on conflicting door observations.
   private pendingMerges = new Map<number, { prNumber: number; head: string; read: number }>();
+  // Tickets the Orchestrator is merging itself right now (auto-merge).
+  private autoMerging = new Set<number>();
   // In-flight merge decisions, so a cancellation can wait for one to finish.
   private decidingMerge = new Map<number, Promise<void>>();
   // `<ticket>:<head>` a merge decision already tried to bring up to date, so a stale
@@ -1536,14 +1540,25 @@ export class Engine {
         if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
         return;
       }
+      // Marked before the call: a poll that sees this merge first still records it as auto.
+      this.autoMerging.add(id);
       try {
-        await github.mergePullRequest(repo.owner, repo.name, prNumber, finalPolicy.method, head);
-      } catch (error) {
-        if (!(error instanceof PullRequestHeadChanged)) throw error;
-        if (canMerge(store.getTicket(id)!)) this.handBack(id, HEAD_MOVED);
-        return;
+        try {
+          await github.mergePullRequest(repo.owner, repo.name, prNumber, finalPolicy.method, head);
+        } catch (error) {
+          // The call failed, so a merge a poll saw meanwhile was the user's, not this one.
+          if (store.getTicket(id)!.state === 'merged') {
+            store.recordAutoMerged(id, false);
+            this.emit(id);
+          }
+          if (!(error instanceof PullRequestHeadChanged)) throw error;
+          if (canMerge(store.getTicket(id)!)) this.handBack(id, HEAD_MOVED);
+          return;
+        }
+        await this.merged(stored);
+      } finally {
+        this.autoMerging.delete(id);
       }
-      await this.merged(stored);
       return;
     }
   }
@@ -1915,14 +1930,23 @@ export class Engine {
     this.track(work);
   }
 
-  private async resolveStop(ticket: StoredTicket, signal: AbortSignal): Promise<void> {
+  private async resolveStop(ticket: StoredTicket, signal: AbortSignal, runsBefore?: number): Promise<void> {
     // A cancellation decides the outcome itself.
     if (signal.reason === 'cancelled' || frozen(this.deps.store.getTicket(ticket.id)!)) return;
     if (signal.reason === 'merged') {
       await this.merged(ticket);
     } else {
-      this.handBack(ticket.id, signal.reason === 'closed' ? PR_CLOSED : RUN_STOPPED);
+      const at = runsBefore === undefined ? undefined : this.handbackRunEnd(ticket.id, runsBefore);
+      this.handBack(ticket.id, signal.reason === 'closed' ? PR_CLOSED : RUN_STOPPED, at);
     }
+  }
+
+  // The end of the Run this work recorded, if its own outcome is a Handback.
+  private handbackRunEnd(id: number, runsBefore: number): string | undefined {
+    const runs = this.deps.store.listRuns(id);
+    const run = runs.length > runsBefore ? runs.at(-1) : undefined;
+    if (!run?.endedAt || !run.outcome || !HANDBACK_RUN_OUTCOMES.has(run.outcome)) return undefined;
+    return run.endedAt;
   }
 
   // Routing at run time: the Ticket's own Model Tier, unless its Agent is near its
@@ -2040,7 +2064,7 @@ export class Engine {
     if (terminal(store.getTicket(ticket.id)!.state)) return;
     this.pendingMerges.delete(ticket.id);
     this.labelObservations.delete(ticket.id);
-    store.finishTicket(ticket.id, 'merged', clock.now());
+    store.finishTicket(ticket.id, 'merged', clock.now(), this.autoMerging.has(ticket.id));
     this.emit(ticket.id);
     // Retry can hold the repo lock, and an external merge can arrive during a Run.
     // Let the caller release the lock and any active work settle before deleting files.
@@ -2117,9 +2141,10 @@ export class Engine {
       this.freeSlot(ticket.tier.agent);
       return;
     }
+    const runsBefore = store.listRuns(id).length;
     const end = await this.run(id, repo, signal);
     if (signal.aborted) {
-      await this.resolveStop(ticket, signal);
+      await this.resolveStop(ticket, signal, runsBefore);
       return;
     }
     if (frozen(store.getTicket(id)!)) return;
@@ -2147,7 +2172,7 @@ export class Engine {
         }
         return;
       case 'handback':
-        this.handBack(id, end.reason);
+        this.handBack(id, end.reason, this.handbackRunEnd(id, runsBefore));
         return;
       case 'succeeded': {
         const current = store.getTicket(id)!;
@@ -2183,10 +2208,15 @@ export class Engine {
     this.retryBackoff.delete(id);
   }
 
-  private handBack(id: number, reason: string): void {
+  // `byRunEndedAt`: the end of the Run whose own outcome this Handback is, so Activity
+  // can tell the Run's entry already shows it. Home dates it by when it happened.
+  private handBack(id: number, reason: string, byRunEndedAt?: string): void {
     if (frozen(this.deps.store.getTicket(id)!)) return;
     this.pendingMerges.delete(id);
-    this.deps.store.transaction(() => this.deps.store.updateTicket(id, { state: 'handback', handbackReason: reason, fixUp: null, refreshes: 0 }));
+    this.deps.store.transaction(() => this.deps.store.updateTicket(id, {
+      state: 'handback', handbackReason: reason, handedBackAt: this.deps.clock.now(),
+      handbackRunEndedAt: byRunEndedAt ?? null, fixUp: null, refreshes: 0,
+    }));
     this.emit(id);
   }
 

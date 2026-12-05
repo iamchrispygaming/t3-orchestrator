@@ -2,8 +2,10 @@
 // `fetchFn` is the browser's fetch, or the server's in-process handler.
 import { z } from 'zod';
 import {
+  activityFeedSchema,
   approvedPlanSchema,
   needsYouSchema,
+  homeSchema,
   parallelLimitsSchema,
   planSchema,
   serverEventSchema,
@@ -13,10 +15,12 @@ import {
   targetRepoSchema,
   ticketDetailSchema,
   ticketSchema,
+  type ActivityQuery,
   type AddTargetRepoRequest,
   type AmendPlanRequest,
   type ReplanTicketRequest,
   type EditPlanDraftRequest,
+  type HomeQuery,
   type ListTicketsQuery,
   type ModelTier,
   type RegisterApprovedPlanRequest,
@@ -91,12 +95,7 @@ export function createApiClient(fetchFn: FetchFn) {
       return ticketDetailSchema.parse(await call(`/api/tickets/${id}`));
     },
     async listTickets(query: ListTicketsQuery, signal?: AbortSignal) {
-      const params = new URLSearchParams();
-      for (const [key, value] of Object.entries(query)) {
-        if (value !== undefined) params.set(key, String(value));
-      }
-      const path = params.size ? `/api/tickets?${params}` : '/api/tickets';
-      return z.array(ticketSchema).parse(await call(path, { signal }));
+      return z.array(ticketSchema).parse(await call(withQuery('/api/tickets', query), { signal }));
     },
     async getNeedsYou() {
       return needsYouSchema.parse(await call('/api/needs-you'));
@@ -140,6 +139,12 @@ export function createApiClient(fetchFn: FetchFn) {
     async discardPlan(id: number) {
       await call(`/api/plans/${id}`, { method: 'DELETE' });
     },
+    async getHome(query: HomeQuery = {}, signal?: AbortSignal) {
+      return homeSchema.parse(await call(withQuery('/api/home', query), { signal }));
+    },
+    async getActivity(query: ActivityQuery = {}, signal?: AbortSignal) {
+      return activityFeedSchema.parse(await call(withQuery('/api/activity', query), { signal }));
+    },
     async events(): Promise<EventStream> {
       const res = await fetchFn('/api/events', { headers: { accept: 'text/event-stream' } });
       if (!res.ok || !res.body) throw new Error(`GET /api/events failed (${res.status})`);
@@ -171,6 +176,14 @@ export function createApiClient(fetchFn: FetchFn) {
       };
     },
   };
+}
+
+function withQuery(path: string, query: Record<string, unknown>): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) params.set(key, String(value));
+  }
+  return params.size ? `${path}?${params}` : path;
 }
 
 export type ApiClient = ReturnType<typeof createApiClient>;

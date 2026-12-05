@@ -8,17 +8,19 @@ import { api, useLive } from './live.ts';
 import { TicketDrawer } from './TicketDrawer.tsx';
 import { TicketsPage } from './TicketsPage.tsx';
 import { ConfigurationPage } from './ConfigurationPage.tsx';
+import { ActivityPage } from './ActivityPage.tsx';
+import { HomePage } from './HomePage.tsx';
 import { PlannerPage, type PlannerRoute } from './PlannerPage.tsx';
 import { AGENT_NAMES } from './tickets.ts';
 
 const PAGES = [
-  { id: 'home', label: 'Home', icon: 'home', comesWith: '#47' },
+  { id: 'home', label: 'Home', icon: 'home' },
   { id: 'tickets', label: 'Tickets', icon: 'ticket' },
   { id: 'agents', label: 'Agents', icon: 'bot' },
   { id: 'planner', label: 'Planner', icon: 'chat' },
-  { id: 'activity', label: 'Activity', icon: 'pulse', comesWith: '#47' },
+  { id: 'activity', label: 'Activity', icon: 'pulse' },
   { id: 'settings', label: 'Settings', icon: 'gear' },
-] as const satisfies readonly { id: string; label: string; icon: IconName; comesWith?: string }[];
+] as const satisfies readonly { id: string; label: string; icon: IconName }[];
 
 type PageId = (typeof PAGES)[number]['id'];
 type Route = { page: PageId; ticketId: number | null; plan: PlannerRoute };
@@ -27,7 +29,7 @@ function parseRoute(hash: string): Route {
   const [, page, id] = hash.split('/');
   const known = PAGES.find((p) => p.id === page);
   const plan: PlannerRoute = known?.id !== 'planner' || !id ? null : id === 'new' ? 'new' : Number(id);
-  return { page: known?.id ?? 'tickets', ticketId: known?.id === 'tickets' && id ? Number(id) : null, plan };
+  return { page: known?.id ?? 'home', ticketId: known?.id === 'tickets' && id ? Number(id) : null, plan };
 }
 
 function useRoute(): [Route, (hash: string) => void] {
@@ -144,8 +146,10 @@ export function App() {
           />
         ) : page.id === 'agents' || page.id === 'settings' ? (
           <ConfigurationPage key={page.id} page={page.id} tickets={live.tickets} />
+        ) : page.id === 'home' ? (
+          <HomePage tickets={live.tickets} plans={live.plans} />
         ) : (
-          <div className="grid h-full place-items-center text-mute">The {page.label} page comes with {page.comesWith}.</div>
+          <ActivityPage tickets={live.tickets} plans={live.plans} />
         )}
       </main>
 

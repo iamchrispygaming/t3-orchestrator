@@ -92,6 +92,7 @@ export class FakeGitHub implements GitHub {
   private pullHolds: (Hold & { key: string })[] = [];
   private reopenHold: Hold | undefined;
   private createHold: (Hold & { number?: number }) | undefined;
+  private mergeHold: Hold | undefined;
   private loseCreateIssueAfter: number | null = null;
   private readRepoHolds = new Map<string, Hold>();
   private agedOut = new Set<string>();
@@ -340,6 +341,15 @@ export class FakeGitHub implements GitHub {
     const arrival = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     this.issueHolds.push({ key: this.issueKey(owner, name, number), skip, arrived: arrival.resolve, released: release.promise });
+    return { arrived: arrival.promise, release: () => release.resolve() };
+  }
+
+  // Delays the next mergePullRequest until `release()`; it then answers as GitHub
+  // would at that moment (a PR merged meanwhile is no longer open: an error).
+  holdMergePullRequest() {
+    const arrival = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    this.mergeHold = { arrived: arrival.resolve, released: release.promise };
     return { arrived: arrival.promise, release: () => release.resolve() };
   }
 
@@ -608,6 +618,12 @@ export class FakeGitHub implements GitHub {
   async mergePullRequest(owner: string, name: string, number: number, method: MergeMethod, expectedHead: string): Promise<void> {
     this.record('mergePullRequest', owner, name);
     this.maybeFail('mergePullRequest');
+    const hold = this.mergeHold;
+    if (hold) {
+      this.mergeHold = undefined;
+      hold.arrived();
+      await hold.released;
+    }
     const pr = this.openPull(owner, name, number);
     if (pr.draft) throw new Error(`PR #${number} is still a draft`);
     if (git(this.repo(owner, name).info.cloneUrl, 'rev-parse', `refs/heads/${pr.head}`) !== expectedHead) {

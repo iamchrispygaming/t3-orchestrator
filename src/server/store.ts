@@ -177,6 +177,12 @@ const migrations: string[] = [
    ALTER TABLE plans ADD COLUMN label_swaps TEXT;`,
   // Refresh (#31): consecutive Refreshes, so a third conflict in a row hands back.
   `ALTER TABLE tickets ADD COLUMN refreshes INTEGER NOT NULL DEFAULT 0;`,
+  // Whether a Merged Ticket was the Orchestrator's auto-merge (1) or the user's (0); when
+  // a Ticket was last handed back, and the end of the Run whose own outcome that
+  // Handback was (NULL for any other Handback); NULL from before.
+  `ALTER TABLE tickets ADD COLUMN auto_merged INTEGER;
+   ALTER TABLE tickets ADD COLUMN handed_back_at TEXT;
+   ALTER TABLE tickets ADD COLUMN handback_run_ended_at TEXT;`,
 ];
 
 // Run outcomes that are not failures: the next Run's instructions skip past them
@@ -551,6 +557,8 @@ export class Store {
       tier?: ModelTier;
       door?: Door;
       handbackReason?: string | null;
+      handedBackAt?: Date;
+      handbackRunEndedAt?: string | null;
       publishedHead?: string;
       pausedFrom?: TicketState | null;
       quotaHold?: QuotaHold | null;
@@ -579,6 +587,12 @@ export class Store {
     if (change.handbackReason !== undefined) {
       this.db.prepare('UPDATE tickets SET handback_reason = ? WHERE id = ?').run(change.handbackReason, id);
     }
+    if (change.handedBackAt !== undefined) {
+      this.db.prepare('UPDATE tickets SET handed_back_at = ? WHERE id = ?').run(change.handedBackAt.toISOString(), id);
+    }
+    if (change.handbackRunEndedAt !== undefined) {
+      this.db.prepare('UPDATE tickets SET handback_run_ended_at = ? WHERE id = ?').run(change.handbackRunEndedAt, id);
+    }
     if (change.publishedHead !== undefined) {
       this.db.prepare('UPDATE tickets SET published_head = ? WHERE id = ?').run(change.publishedHead, id);
     }
@@ -605,12 +619,18 @@ export class Store {
   // Merged or Cancelled: the Ticket's work is over, from `at`.
   // A Merged Ticket's cancellation mark is cleared: the merge won. A Cancelled one keeps
   // it, which says where it was cancelled from.
-  finishTicket(id: number, state: Extract<TicketState, 'merged' | 'cancelled'>, at: Date): void {
+  // `autoMerged`: the Orchestrator merged it itself, so Activity shows it as auto-merged.
+  finishTicket(id: number, state: Extract<TicketState, 'merged' | 'cancelled'>, at: Date, autoMerged = false): void {
     this.db.prepare(
       `UPDATE tickets SET state = ?, finished_at = ?, review_context = NULL, handback_reason = NULL, fix_up = NULL,
-         quota_hold = NULL, paused_from = NULL, cancellation = CASE WHEN ? = 'merged' THEN NULL ELSE cancellation END
+         quota_hold = NULL, paused_from = NULL, cancellation = CASE WHEN ? = 'merged' THEN NULL ELSE cancellation END,
+         auto_merged = CASE WHEN ? = 'merged' THEN ? ELSE NULL END
        WHERE id = ?`,
-    ).run(state, at.toISOString(), state, id);
+    ).run(state, at.toISOString(), state, state, autoMerged ? 1 : 0, id);
+  }
+
+  recordAutoMerged(id: number, autoMerged: boolean): void {
+    this.db.prepare("UPDATE tickets SET auto_merged = ? WHERE id = ? AND state = 'merged'").run(autoMerged ? 1 : 0, id);
   }
 
   // Merged or Cancelled Tickets whose finish is at or before `cutoff` and whose Run logs are still kept.
@@ -980,7 +1000,63 @@ export class Store {
       .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
       .run(key, JSON.stringify(value));
   }
+
+  // Everything Home and the Activity feed are derived from, on Target Repos the
+  // user has not removed, each list in the order it was recorded.
+  activityRecords(): ActivityRecords {
+    const live = 'r.removed_at IS NULL';
+    const tickets = (this.db.prepare(`${SELECT_TICKETS} WHERE ${live} ORDER BY t.id`).all() as Row[]).map((row) => ({
+      ...toTicket(row),
+      planId: row.plan_id == null ? null : Number(row.plan_id),
+      finishedAt: row.finished_at == null ? null : String(row.finished_at),
+      autoMerged: row.auto_merged == null ? null : Number(row.auto_merged) === 1,
+      handedBackAt: row.handed_back_at == null ? null : String(row.handed_back_at),
+      handbackRunEndedAt: row.handback_run_ended_at == null ? null : String(row.handback_run_ended_at),
+      autoMerge: this.repoSettings(Number(row.repo_id)).autoMerge,
+    }));
+    const history = (table: 'runs' | 'reviews') => this.db.prepare(
+      `SELECT x.* FROM ${table} x JOIN tickets t ON t.id = x.ticket_id JOIN target_repos r ON r.id = t.repo_id
+       WHERE ${live} ORDER BY x.id`,
+    ).all() as Row[];
+    const runs = history('runs').map((r) => ({
+      ticketId: Number(r.ticket_id),
+      tier: JSON.parse(String(r.tier)) as ModelTier,
+      endedAt: r.ended_at == null ? null : String(r.ended_at),
+      outcome: (r.outcome ?? null) as RunOutcomeKind | null,
+      reason: r.reason == null ? null : String(r.reason),
+    }));
+    const reviews = history('reviews').map((r) => ({
+      ticketId: Number(r.ticket_id),
+      tier: JSON.parse(String(r.tier)) as ModelTier,
+      endedAt: r.ended_at == null ? null : String(r.ended_at),
+      verdict: (r.verdict ?? null) as ReviewRecord['verdict'],
+      findings: r.findings == null ? null : String(r.findings),
+    }));
+    const plans = (this.db.prepare(
+      `SELECT p.*, r.owner || '/' || r.name AS repo FROM plans p JOIN target_repos r ON r.id = p.repo_id WHERE ${live} ORDER BY p.id`,
+    ).all() as Row[]).map((row) => ({ ...toPlan(row), repo: String(row.repo), messages: this.listPlanMessages(Number(row.id)) }));
+    const approvedPlans = (this.db.prepare(
+      `SELECT a.*, r.owner || '/' || r.name AS repo FROM approved_plans a JOIN target_repos r ON r.id = a.repo_id
+       WHERE ${live} ORDER BY a.id`,
+    ).all() as Row[]).map((row) => ({ id: Number(row.id), repo: String(row.repo), approvedAt: String(row.approved_at) }));
+    return { tickets, runs, reviews, plans, approvedPlans };
+  }
 }
+
+export type ActivityRecords = {
+  // autoMerge: the Target Repo setting now; read only for Tickets merged before autoMerged was recorded.
+  // autoMerged: recorded at the merge; null on Tickets merged before it was recorded.
+  // handedBackAt: when it was last handed back; null on Handbacks from before it was recorded.
+  // handbackRunEndedAt: the end of the Run whose own outcome that Handback was, if any.
+  tickets: (StoredTicket & {
+    planId: number | null; finishedAt: string | null; autoMerged: boolean | null; handedBackAt: string | null;
+    handbackRunEndedAt: string | null; autoMerge: boolean;
+  })[];
+  runs: { ticketId: number; tier: ModelTier; endedAt: string | null; outcome: RunOutcomeKind | null; reason: string | null }[];
+  reviews: { ticketId: number; tier: ModelTier; endedAt: string | null; verdict: ReviewRecord['verdict']; findings: string | null }[];
+  plans: (StoredPlan & { repo: string; messages: PlanMessage[] })[];
+  approvedPlans: { id: number; repo: string; approvedAt: string }[];
+};
 
 function toPlan(row: Row): StoredPlan {
   return {
