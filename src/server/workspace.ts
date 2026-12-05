@@ -17,6 +17,32 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return stdout.trim();
 }
 
+async function isAncestor(gitDir: string, ancestor: string, ref: string): Promise<boolean> {
+  try {
+    await git(gitDir, 'merge-base', '--is-ancestor', ancestor, ref);
+    return true;
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 1) return false;
+    throw error;
+  }
+}
+
+// A rebase writes commits as the committer. Use the user's git identity; with none
+// configured, name the Orchestrator rather than fail (authors are kept either way).
+async function committer(cwd: string): Promise<string[]> {
+  try {
+    await git(cwd, 'var', 'GIT_COMMITTER_IDENT');
+    return [];
+  } catch {
+    return ['-c', 'user.name=T3 Orchestrator', '-c', 'user.email=t3-orchestrator@localhost'];
+  }
+}
+
+// Where a clean rebase records its result until it is pushed (see rebaseOnDefault).
+function rebasedRef(branch: string): string {
+  return `refs/t3o/rebased/${branch}`;
+}
+
 export type TicketFolders = { worktree: string; scratch: string };
 
 // Git operations on one bare clone run one at a time: Tickets of the same Target
@@ -238,6 +264,62 @@ export class RepoWorkspace {
     await rm(this.root, { recursive: true, force: true, maxRetries: 5 });
   }
 
+  // The default branch's head on the remote right now, without fetching (no GitHub
+  // API call, so no rate limit). Null when there is no clone or no such branch.
+  async remoteHead(branch: string): Promise<string | null> {
+    if (!existsSync(this.gitDir)) return null;
+    const line = await git(this.gitDir, 'ls-remote', 'origin', `refs/heads/${branch}`);
+    return line.split(/\s/)[0] || null;
+  }
+
+  // Brings a published Ticket branch up to date with the latest default branch by a
+  // plain rebase in its worktree. Decided from `published`, the head on GitHub, not
+  // the local branch: a rebase whose push failed moved only the local branch, and is
+  // `rebased` again so the caller pushes it. `moved`: the local branch holds other
+  // work the Orchestrator never published. `conflict`: the rebase was aborted and the
+  // branch is as it was. Nothing is pushed here.
+  rebaseOnDefault(
+    issueNumber: number,
+    branch: string,
+    defaultBranch: string,
+    published: string,
+  ): Promise<'up-to-date' | 'rebased' | 'conflict' | 'moved'> {
+    return serially(this.gitDir, async () => {
+      const { worktree } = this.ticketFolders(issueNumber);
+      const ref = `refs/heads/${branch}`;
+      await git(this.gitDir, 'fetch', '--prune', 'origin');
+      if (await isAncestor(this.gitDir, `origin/${defaultBranch}`, published)) return 'up-to-date';
+      const local = await git(this.gitDir, 'rev-parse', ref);
+      const unpushed = local !== published && local === (await git(this.gitDir, 'rev-parse', '--verify', '--quiet', rebasedRef(branch)).catch(() => ''));
+      if (local !== published && !unpushed) return 'moved';
+      // Still on the latest default branch: push it as it is.
+      if (unpushed && (await isAncestor(this.gitDir, `origin/${defaultBranch}`, ref))) return 'rebased';
+      assertDataPath(this.dataFolder, worktree);
+      if (!existsSync(worktree)) {
+        await git(this.gitDir, 'worktree', 'prune');
+        await git(this.gitDir, 'worktree', 'add', worktree, branch);
+      }
+      if ((await git(worktree, 'symbolic-ref', '--short', 'HEAD')) !== branch) return 'moved';
+      if ((await git(worktree, 'status', '--porcelain')) !== '') return 'moved';
+      // An unpushed rebase onto an older default branch: start again from what GitHub has.
+      if (unpushed) await git(worktree, 'reset', '--quiet', '--hard', published);
+      try {
+        await git(worktree, ...(await committer(worktree)), 'rebase', '--quiet', `origin/${defaultBranch}`);
+        // Marks the result as the Orchestrator's own, until a push publishes it.
+        await git(this.gitDir, 'update-ref', rebasedRef(branch), ref);
+        return 'rebased';
+      } catch (error) {
+        await git(worktree, 'rebase', '--abort').catch(() => undefined);
+        // Only a conflict, with the branch back where it was, is a conflict. Anything
+        // else (git itself failing) is an Orchestrator error, not the Ticket's.
+        const output = `${String((error as { stdout?: unknown }).stdout ?? '')}${String((error as { stderr?: unknown }).stderr ?? '')}`;
+        const restored = (await git(this.gitDir, 'rev-parse', `refs/heads/${branch}`)) === published;
+        if (restored && /conflict/i.test(output)) return 'conflict';
+        throw error;
+      }
+    });
+  }
+
   // Only the Orchestrator pushes; Agents just commit in their worktree.
   // Force-pushes `branch` only while the remote branch is still at `expectedHead`,
   // the head the Orchestrator last published (null: the branch must not exist yet),
@@ -253,6 +335,7 @@ export class RepoWorkspace {
         }
         throw error;
       }
+      await git(this.gitDir, 'update-ref', '-d', rebasedRef(branch)).catch(() => undefined);
       return git(this.gitDir, 'rev-parse', ref);
     });
   }

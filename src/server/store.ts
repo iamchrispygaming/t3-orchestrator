@@ -175,6 +175,8 @@ const migrations: string[] = [
    ALTER TABLE plans ADD COLUMN baseline TEXT; -- the live Plan as GitHub held it when the amendment started
    ALTER TABLE plans ADD COLUMN publication_started INTEGER NOT NULL DEFAULT 0;
    ALTER TABLE plans ADD COLUMN label_swaps TEXT;`,
+  // Refresh (#31): consecutive Refreshes, so a third conflict in a row hands back.
+  `ALTER TABLE tickets ADD COLUMN refreshes INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 // Run outcomes that are not failures: the next Run's instructions skip past them
@@ -191,7 +193,7 @@ export type StoredApprovedPlan = { id: number; repoId: number; approvedAt: strin
 
 export type NewTicket = Omit<
   StoredTicket,
-  'id' | 'repo' | 'prNumber' | 'handbackReason' | 'publishedHead' | 'pausedFrom' | 'quotaHold' | 'fixUp' | 'reviewContext' | 'cancellation'
+  'id' | 'repo' | 'prNumber' | 'handbackReason' | 'publishedHead' | 'pausedFrom' | 'quotaHold' | 'fixUp' | 'reviewContext' | 'cancellation' | 'refreshes'
 > & {
   planId: number;
   planPosition: number;
@@ -235,6 +237,9 @@ export type StoredTicket = Ticket & {
   fixUp: FixUp | null;
   reviewContext: ReviewContext | null;
   cancellation: Cancellation | null;
+  // Refreshes started in a row because a rebase conflicted. Reset when one isn't
+  // followed by a conflict (a clean rebase, or already up to date) and on Escalation.
+  refreshes: number;
 };
 
 // One Run's or Review's usage, with its Cost when it could be priced.
@@ -551,8 +556,10 @@ export class Store {
       quotaHold?: QuotaHold | null;
       fixUp?: FixUp | null;
       cancellation?: Cancellation | null;
+      refreshes?: number;
     },
   ): void {
+    if (change.refreshes !== undefined) this.db.prepare('UPDATE tickets SET refreshes = ? WHERE id = ?').run(change.refreshes, id);
     if (change.state !== undefined) {
       this.db.prepare('UPDATE tickets SET state = ?, review_context = NULL WHERE id = ?').run(change.state, id);
     }
@@ -1019,6 +1026,7 @@ function toTicket(row: Row): StoredTicket {
     pausedFrom: row.paused_from == null ? null : (String(row.paused_from) as TicketState),
     quotaHold: row.quota_hold == null ? null : (String(row.quota_hold) as QuotaHold),
     fixUp: row.fix_up == null ? null : (JSON.parse(String(row.fix_up)) as FixUp),
+    refreshes: Number(row.refreshes ?? 0),
     reviewContext: row.review_context == null ? null : (JSON.parse(String(row.review_context)) as ReviewContext),
     cancellation: row.cancellation == null ? null : (JSON.parse(String(row.cancellation)) as Cancellation),
   };

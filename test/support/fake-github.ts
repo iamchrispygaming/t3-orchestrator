@@ -17,7 +17,10 @@ import type {
   RepoSnapshot,
 } from '../../src/server/github.ts';
 import { IssueNotFound, PullRequestHeadChanged } from '../../src/server/github.ts';
-import { git } from './git.ts';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { commitFile, git } from './git.ts';
 
 export type FakePullRequest = NewPullRequest & {
   headRepo?: { owner: string; name: string } | null; // default: the repo itself
@@ -200,7 +203,24 @@ export class FakeGitHub implements GitHub {
     this.repo(owner, name).info.defaultBranch = branch;
   }
 
+  // Someone pushes a commit writing `file` to the default branch on GitHub (a direct
+  // push, say). Returns the new tip. Like the real issue-list probe, it doesn't count
+  // as a change: no issue or pull request was touched.
+  moveDefaultBranch(owner: string, name: string, file: string, content: string): string {
+    const repo = this.repo(owner, name);
+    const clone = mkdtempSync(join(tmpdir(), 't3o-push-'));
+    try {
+      git(clone, 'clone', '--quiet', '--branch', repo.info.defaultBranch, repo.info.cloneUrl, '.');
+      commitFile(clone, file, content, `Change ${file}`);
+      git(clone, 'push', '--quiet', 'origin', `HEAD:refs/heads/${repo.info.defaultBranch}`);
+      return git(clone, 'rev-parse', 'HEAD');
+    } finally {
+      rmSync(clone, { recursive: true, force: true });
+    }
+  }
+
   // Whether the PR's head contains its base's current tip (the base moved on: false).
+  // Unset: read from the remote's branches.
   setUpToDate(owner: string, name: string, number: number, upToDate: boolean | null): void {
     this.upToDates.set(this.issueKey(owner, name, number), upToDate);
   }
@@ -228,6 +248,15 @@ export class FakeGitHub implements GitHub {
   private testMerge(owner: string, name: string, number: number): string | null {
     const key = this.issueKey(owner, name, number);
     return this.testMerges.has(key) ? this.testMerges.get(key)! : `test-merge-${number}`;
+  }
+
+  private containsBase(owner: string, name: string, pr: FakePullRequest): boolean {
+    try {
+      git(this.repo(owner, name).info.cloneUrl, 'merge-base', '--is-ancestor', `refs/heads/${pr.base}`, `refs/heads/${pr.head}`);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private pullHead(owner: string, name: string, branch: string): string {
@@ -673,7 +702,7 @@ export class FakeGitHub implements GitHub {
       mergeCommit: this.testMerge(owner, name, number),
       mergeable: this.mergeables.has(key) ? this.mergeables.get(key)! : true,
       defaultBranch: this.repo(owner, name).info.defaultBranch,
-      upToDate: this.upToDates.has(key) ? this.upToDates.get(key)! : true,
+      upToDate: this.upToDates.has(key) ? this.upToDates.get(key)! : this.containsBase(owner, name, pr),
     };
     const hold = this.pullHolds.find((h) => h.key === key);
     if (hold) {
