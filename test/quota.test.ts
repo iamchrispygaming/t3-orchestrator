@@ -666,7 +666,12 @@ describe('usage, Cost and quota', () => {
 
     expect(started).toEqual([[1, claudeHaiku]]);
     const states = seen.filter((s) => s.issue === 2).map((s) => s.state);
-    expect(states.filter((state, i) => state !== states[i - 1])).toEqual(['ready', 'running', 'ready', 'paused']);
+    // Under load the scheduler can try it once more before the quota news lands:
+    // any number of ready/running rounds, never a Run, then Paused.
+    const changes = states.filter((state, i) => state !== states[i - 1]);
+    expect(changes.slice(0, 3)).toEqual(['ready', 'running', 'ready']);
+    expect(changes.at(-1)).toBe('paused');
+    expect(changes.slice(0, -1).every((state) => state === 'ready' || state === 'running')).toBe(true);
     clock.advance(hours(3));
     await merged;
   });

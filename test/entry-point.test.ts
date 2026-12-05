@@ -123,6 +123,12 @@ describe('the real entry point', () => {
     expect(realDependencies().ghAuth).toBe(ghCliAuth);
   });
 
+  // Only built, never called: no test reaches GitHub.
+  it('talks to GitHub with the real client, on the token gh gave', async () => {
+    const { OctokitGitHub } = await import('../src/server/github-client.ts');
+    expect(realDependencies().github('t0ken')).toBeInstanceOf(OctokitGitHub);
+  });
+
   // Only built, never started: no test runs real `claude`.
   it('runs Agents with the Claude Code adapter when the Codex executable is unavailable', async () => {
     const { agentRunner } = realDependencies({ T3O_CODEX_EXE: 'not-an-absolute-executable' });

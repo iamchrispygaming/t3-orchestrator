@@ -13,9 +13,9 @@ import { systemClock } from './clock.ts';
 import { discoverCodex } from './codex-code.ts';
 import { resolveDataFolder } from './data-folder.ts';
 import { ghCliAuth, GhNotLoggedIn } from './gh-auth.ts';
+import { OctokitGitHub } from './github-client.ts';
 import { osNotifier } from './os-notifier.ts';
 import { startServer, type StartDeps } from './server.ts';
-import { unwiredGitHub } from './unwired.ts';
 
 export const DEFAULT_PORT = 4317;
 export const WEB_ROOT = fileURLToPath(new URL('../../dist/web', import.meta.url));
@@ -24,13 +24,14 @@ export type RealDependencies = Pick<StartDeps, 'ghAuth' | 'github' | 'agentRunne
   codexUnavailable?: string;
 };
 
-// The one place the real app's dependencies are built.
+// The one place the real app's dependencies are built. GitHub is the real
+// client, on the token `gh auth token` gave at startup (memory only).
 export function realDependencies(env: NodeJS.ProcessEnv = process.env): RealDependencies {
   const claude = new ClaudeCodeRunner({ baseEnv: env });
   const codex = discoverCodex(env);
   return {
     ghAuth: ghCliAuth,
-    github: () => unwiredGitHub,
+    github: (token) => new OctokitGitHub(token),
     ...('reason' in codex ? {
       agentRunner: {
         agents: claude.agents,
