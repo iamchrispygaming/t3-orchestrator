@@ -226,6 +226,18 @@ function HandbackActions({ ticket, takeover }: { ticket: Ticket; takeover: Ticke
             <button type="button" className={button} disabled={busy || !tier} onClick={() => tier && void act(() => api.retryTicket(ticket.id, tier))}>
               Retry
             </button>
+            <button
+              type="button"
+              className={button}
+              disabled={busy}
+              title="Rewrite this Ticket through the Planner; you approve the change as a diff. Only for Tickets from a Planner Plan."
+              onClick={() => void act(async () => {
+                const plan = await api.replanTicket(ticket.id);
+                window.location.hash = `#/planner/${plan.id}`;
+              })}
+            >
+              Re-plan
+            </button>
             <button type="button" className={button} disabled={busy} onClick={() => void act(() => api.takeOverTicket(ticket.id))}>
               Take over
             </button>

@@ -1,5 +1,6 @@
 // The Orchestrator's HTTP + SSE API (Hono). Tests drive it in-process through
 // `app.request`; the real process will serve the same app on 127.0.0.1.
+import { AmendmentRefused } from './amendment.ts';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { Hono, type Context } from 'hono';
@@ -17,6 +18,8 @@ import {
   systemStatusSchema,
   retryTicketRequestSchema,
   startPlanRequestSchema,
+  amendPlanRequestSchema,
+  replanTicketRequestSchema,
   updateParallelLimitsRequestSchema,
   type ServerEvent,
   updateSettingsRequestSchema,
@@ -96,6 +99,8 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     quotaTurnEnded: (agent, owner, outcome) => engine.quotaTurnEnded(agent, owner, outcome),
     ladder: () => engine.settings().ladder,
     approveDraft: (id, repoId, draft) => engine.approveDraft(id, repoId, draft),
+    amendmentReleased: () => engine.settingsChanged(),
+    reconcileAmendment: (planId) => engine.reconcileAmendment(planId),
     agentRunner: deps.agentRunner,
     clock,
     dataFolder,
@@ -143,7 +148,9 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
   app.onError((error, c) => {
     if (error instanceof NotJson) return c.json({ error: error.message }, 415);
     if (error instanceof PlanNotFound || error instanceof NotFound) return c.json({ error: error.message }, 404);
-    if (error instanceof PlanBusy || error instanceof Refused) return c.json({ error: error.message }, 409);
+    if (error instanceof PlanBusy || error instanceof Refused || error instanceof AmendmentRefused) {
+      return c.json({ error: error.message }, 409);
+    }
     return c.json({ error: error.message }, 500);
   });
 
@@ -278,6 +285,18 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     const req = await parseBody(c, replyToPlanRequestSchema);
     if (!req.success) return c.json({ error: req.error.message }, 400);
     return c.json(await planner.reply(Number(c.req.param('id')), req.data));
+  });
+
+  app.post('/api/tickets/:id/replan', async (c) => {
+    const req = await parseBody(c, replanTicketRequestSchema);
+    if (!req.success) return c.json({ error: req.error.message }, 400);
+    return c.json(await planner.replan(Number(c.req.param('id')), req.data), 201);
+  });
+
+  app.post('/api/plans/:id/amend', async (c) => {
+    const req = await parseBody(c, amendPlanRequestSchema);
+    if (!req.success) return c.json({ error: req.error.message }, 400);
+    return c.json(await planner.amend(Number(c.req.param('id')), req.data), 201);
   });
 
   app.post('/api/plans/:id/approve', async (c) =>

@@ -207,6 +207,30 @@ export type PlanMessage = z.infer<typeof planMessageSchema>;
 export const planStatusSchema = z.enum(['thinking', 'asking', 'drafted', 'failed', 'publishing', 'approved', 'paused', 'cancelled']);
 export type PlanStatus = z.infer<typeof planStatusSchema>;
 
+// An amendment against the live Plan it amends, by Ticket key. `refused`: changes to
+// Tickets that have started (any Run, or a state past Ready; a Handback only for the
+// Re-plan of that Ticket), or a Re-plan that leaves its Ticket as it was. While it
+// lists any, or any conflict, the amendment cannot be approved.
+const planEdgeSchema = z.object({ key: z.string(), blockedBy: z.string() });
+export const planDiffSchema = z.object({
+  spec: z.boolean(), // the Spec's title or body changed
+  added: z.array(z.object({ key: z.string(), title: z.string() })),
+  changed: z.array(z.object({
+    key: z.string(),
+    issueNumber: z.number().int(),
+    title: z.string(),
+    fields: z.array(z.enum(['title', 'body', 'tier', 'door', 'blockedBy'])),
+  })),
+  removed: z.array(z.object({ key: z.string(), issueNumber: z.number().int(), title: z.string() })),
+  addedEdges: z.array(planEdgeSchema),
+  removedEdges: z.array(planEdgeSchema),
+  refused: z.array(z.object({ key: z.string(), issueNumber: z.number().int(), reason: z.string() })),
+  // Issues edited on GitHub since the amendment started, found when its approval was
+  // tried. They are never overwritten: start a new amendment, which starts from GitHub.
+  conflicts: z.array(z.object({ key: z.string(), issueNumber: z.number().int(), reason: z.string() })),
+});
+export type PlanDiff = z.infer<typeof planDiffSchema>;
+
 export const planSchema = z.object({
   id: z.number().int(),
   repoId: z.number().int(),
@@ -217,9 +241,24 @@ export const planSchema = z.object({
   draft: planDraftSchema.nullable(),
   approvedPlanId: z.number().int().optional(),
   specIssue: issueRefSchema.optional(),
+  // An amendment names the approved Plan it amends; the diff is against that live Plan.
+  amendsPlanId: z.number().int().optional(),
+  // Set once an approved amendment of this Plan replaced it as the live Plan.
+  amendedByPlanId: z.number().int().optional(),
+  // The handed-back Ticket a Re-plan amendment rewrites.
+  replanTicketId: z.number().int().optional(),
+  diff: planDiffSchema.optional(),
   messages: z.array(planMessageSchema),
 });
 export type Plan = z.infer<typeof planSchema>;
+
+// What the user wants changed in an approved Plan.
+export const amendPlanRequestSchema = z.object({ text: z.string().min(1) });
+export type AmendPlanRequest = z.infer<typeof amendPlanRequestSchema>;
+
+// Re-plan a handed-back Ticket, optionally saying what should change.
+export const replanTicketRequestSchema = z.object({ text: z.string().optional() });
+export type ReplanTicketRequest = z.infer<typeof replanTicketRequestSchema>;
 
 export const startPlanRequestSchema = z.union([
   z.object({ repoId: z.number().int(), seedIssueNumber: z.number().int().positive(), idea: z.string().min(1).optional() }),

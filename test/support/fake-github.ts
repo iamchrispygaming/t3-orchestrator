@@ -350,17 +350,62 @@ export class FakeGitHub implements GitHub {
     this.repo(child.owner, child.name).version++;
   }
 
+  // The Orchestrator's port: only the fields given. Tests also use it, with `labels`,
+  // to edit an issue "on GitHub".
+  async updateIssue({ owner, name, number }: IssueRef, change: { title?: string; body?: string; labels?: string[] }): Promise<void> {
+    this.record('updateIssue', owner, name);
+    this.maybeFail('updateIssue');
+    const issue = this.liveIssue(owner, name, number);
+    if (change.title !== undefined) issue.title = change.title;
+    if (change.body !== undefined) issue.body = change.body;
+    if (change.labels !== undefined) issue.labels = [...change.labels];
+    this.repo(owner, name).version++;
+  }
+
+  async addLabels({ owner, name, number }: IssueRef, labels: string[]): Promise<void> {
+    this.record('addLabels', owner, name);
+    this.maybeFail('addLabels');
+    const issue = this.liveIssue(owner, name, number);
+    issue.labels = [...new Set([...issue.labels, ...labels])];
+    this.repo(owner, name).version++;
+  }
+
+  async removeLabel({ owner, name, number }: IssueRef, label: string): Promise<void> {
+    this.record('removeLabel', owner, name);
+    this.maybeFail('removeLabel');
+    const issue = this.liveIssue(owner, name, number);
+    issue.labels = issue.labels.filter((l) => l !== label);
+    this.repo(owner, name).version++;
+  }
+
+  private liveIssue(owner: string, name: string, number: number): FakeIssue {
+    const issue = this.repo(owner, name).issues.get(number);
+    if (!issue) throw new Error(`no issue #${number} on ${owner}/${name}`);
+    return issue;
+  }
+
+  async removeBlocker(blocked: IssueRef, blocker: IssueRef): Promise<void> {
+    this.maybeFail('removeBlocker');
+    const repo = this.repo(blocked.owner, blocked.name);
+    const same = (ref: IssueRef) => this.issueKey(ref.owner, ref.name, ref.number) === this.issueKey(blocker.owner, blocker.name, blocker.number);
+    const blockers = this.blockerRefs(blocked.owner, blocked.name, blocked.number);
+    if (!blockers.some(same)) return;
+    repo.blockedBy.set(blocked.number, blockers.filter((ref) => !same(ref)));
+    repo.version++;
+  }
+
   async addBlocker(blocked: IssueRef, blocker: IssueRef): Promise<void> {
     await this.getIssue(blocked.owner, blocked.name, blocked.number);
     await this.getIssue(blocker.owner, blocker.name, blocker.number);
     const repo = this.repo(blocked.owner, blocked.name);
-    const blockers = await this.getBlockers(blocked.owner, blocked.name, blocked.number);
+    const blockers = this.blockerRefs(blocked.owner, blocked.name, blocked.number);
     if (blockers.some((ref) => ref.owner === blocker.owner && ref.name === blocker.name && ref.number === blocker.number)) return;
     repo.blockedBy.set(blocked.number, [...blockers, blocker]);
     repo.version++;
   }
 
   async getBlockers(owner: string, name: string, number: number): Promise<Blocker[]> {
+    this.maybeFail('getBlockers');
     this.record('getBlockers', owner, name);
     return this.blockerRefs(owner, name, number).map((ref) => {
       const blockerRepo = this.repo(ref.owner, ref.name);

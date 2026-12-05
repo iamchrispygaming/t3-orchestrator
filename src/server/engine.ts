@@ -36,10 +36,11 @@ import {
   type RunOutcome,
   type Usage,
 } from './agent-runner.ts';
+import { amendmentBase, AmendmentRefused, issueText, normalText, planDiff } from './amendment.ts';
 import type { Clock } from './clock.ts';
 import { appendRunLog, deleteRunLogs } from './data-folder.ts';
-import type { FailedJob, GitHub, IssueRef, NewIssue, PullRequestState, RepoSnapshot } from './github.ts';
-import { doorFromLabels, tierFromLabels } from './labels.ts';
+import type { FailedJob, GitHub, Issue, IssueRef, NewIssue, PullRequestState, RepoSnapshot } from './github.ts';
+import { doorFromLabels, modelLabel, tierFromLabels } from './labels.ts';
 import { PullRequestHeadChanged } from './github.ts';
 import {
   connectedTier,
@@ -53,7 +54,7 @@ import {
 import type { Notifier } from './notifier.ts';
 import { Quota, type QuotaOwner, type TurnOutcome } from './quota.ts';
 import { prSkill } from './pr-skill.ts';
-import type { Cancellation, ReviewContext, Store, StoredPlan, StoredTicket } from './store.ts';
+import type { AmendmentConflict, Cancellation, LabelSwap, ReviewContext, Store, StoredPlan, StoredTicket } from './store.ts';
 import { priced } from './usage.ts';
 import { BranchMoved, RepoWorkspace, type TicketFolders } from './workspace.ts';
 
@@ -134,6 +135,61 @@ function mostCautious(...calls: Call[]): Door {
 // restart in a new data folder, so the Plan's creation time is part of its name.
 function planMarker(plan: StoredPlan, part: string): string {
   return `<!-- t3o:plan=${plan.id}@${plan.createdAt} ${part} -->`;
+}
+
+// One issue an amendment rewrites: the Spec, or a Ticket. `before` is its baseline (GitHub
+// when the amendment started), `after` the amendment's; a Ticket's tier and door are labels.
+type IssueText = { title: string; body: string; tier?: ModelTier; door?: Door };
+type IssueRewrite = { key: string; ref: IssueRef; before: IssueText; after: IssueText };
+type IssueField = 'title' | 'body' | 'tier' | 'door';
+
+function onGitHub(issue: Issue, field: IssueField): string | null {
+  if (field === 'title') return normalText(issue.title);
+  if (field === 'body') return normalText(issueText(issue.body));
+  if (field === 'door') return doorFromLabels(issue.labels);
+  const tier = tierFromLabels(issue.labels);
+  return tier && tierLabel(tier);
+}
+
+function inText(text: IssueText, field: IssueField): string | null {
+  if (field === 'title') return normalText(text.title);
+  if (field === 'body') return normalText(text.body);
+  if (field === 'door') return text.door ?? null;
+  return text.tier ? tierLabel(text.tier) : null;
+}
+
+// The fields the amendment changes on this issue, by the one normalising comparison.
+function writtenFields({ before, after }: IssueRewrite): IssueField[] {
+  const fields: IssueField[] = ['title', 'body', ...(before.tier ? (['tier', 'door'] as const) : [])];
+  return fields.filter((field) => inText(before, field) !== inText(after, field));
+}
+
+// Written fields GitHub holds as neither the baseline nor the amendment: edited on
+// GitHub since the amendment started. Fields it doesn't write are never compared.
+function editedOnGitHub(rewrite: IssueRewrite, issue: Issue, swaps: LabelSwap[]): IssueField[] {
+  return writtenFields(rewrite).filter((field) => {
+    // A swap this amendment started: only its recorded old and new labels are expected
+    // (both while it is cut short); any other routing label is an edit made on GitHub.
+    const swap = swapOf(swaps, rewrite.ref, field);
+    if (swap) return routingLabels(issue, field).some((l) => l !== swap.old && l !== swap.new);
+    const now = onGitHub(issue, field);
+    return now !== inText(rewrite.before, field) && now !== inText(rewrite.after, field);
+  });
+}
+
+const routingLabels = (issue: Issue, field: IssueField) =>
+  issue.labels.filter((l) => l.startsWith(field === 'tier' ? 'model:' : 'door:'));
+
+const swapOf = (swaps: LabelSwap[], ref: IssueRef, field: IssueField) =>
+  swaps.find((s) => s.issue === issueKey(ref) && s.field === field);
+
+const issueKey = (ref: IssueRef) => `${ref.owner}/${ref.name}#${ref.number}`.toLowerCase();
+
+// The `model:*` or `door:*` label a rewrite puts on its issue, for a label field.
+function targetLabel({ after }: IssueRewrite, field: IssueField): string | undefined {
+  if (field === 'tier') return after.tier && modelLabel(after.tier);
+  if (field === 'door') return after.door && `door:${after.door}`;
+  return undefined;
 }
 
 const sameTier = (a: ModelTier, b: ModelTier) =>
@@ -395,17 +451,27 @@ export class Engine {
       const ticket = store.getTicket(id)!;
       if (ticket.state !== 'handback') throw new Refused(`Ticket ${id} is not handed back`);
       this.assertHandedBack(id);
+      const amendment = this.amendmentHolds().get(id);
+      if (amendment !== undefined) {
+        throw new Refused(`Ticket ${id} is held by Plan ${amendment}, an amendment whose approval is unfinished: retry that approval or discard the amendment first`);
+      }
       if (!store.getTargetRepo(repo.id) || store.isTargetRepoRemoving(repo.id)) {
         throw new Refused('The Target Repo was removed');
       }
       return action(ticket, repo);
     });
+    this.trackHandbackAction(id, work);
+    return work;
+  }
+
+  // Work that can reopen a handed-back Ticket's PR: a cancellation waits for it to
+  // finish before it closes the PR, so a late reopen can't outlive the cancellation.
+  private trackHandbackAction(id: number, work: Promise<unknown>): void {
     const settled = work.then(() => undefined, () => undefined);
     this.handbackActions.set(id, settled);
     void settled.then(() => {
       if (this.handbackActions.get(id) === settled) this.handbackActions.delete(id);
     });
-    return work;
   }
 
   // Retry and Take over act only on a Handback that no cancellation has started on.
@@ -456,6 +522,12 @@ export class Engine {
         throw new Refused(`${repo.owner}/${repo.name} is being removed or was removed`);
       }
       const plan = store.getPlan(id)!;
+      if (plan.amendsPlanId !== undefined) {
+        const work = this.applyAmendment(plan, repo, draft);
+        // A Re-plan reopens its Ticket's PR: Cancel Plan waits for it like for a Retry.
+        if (plan.replanTicketId !== undefined) this.trackHandbackAction(plan.replanTicketId, work);
+        return work;
+      }
       const published = plan.publishedIssues;
       // A create whose answer was lost, or a crash before its number was saved, left
       // the issue on GitHub unsaved: its hidden marker finds it instead of a second create.
@@ -495,6 +567,257 @@ export class Engine {
       }, id);
       return { ...approved, spec };
     });
+  }
+
+  // Applies an approved amendment's diff on GitHub, then locally. Every GitHub write is
+  // idempotent (new issues are found by their hidden marker), so a failed or
+  // interrupted approval is simply retried. The Tickets it rewrites are held out of
+  // the queue meanwhile (see amendmentHolds), so none of them can start under it.
+  private async applyAmendment(plan: StoredPlan, repo: TargetRepo, draft: PlanDraft): Promise<ApprovedPlan> {
+    const { store, github } = this.deps;
+    const { owner, name } = repo;
+    const target = store.getPlan(plan.amendsPlanId!);
+    if (target?.amendedByPlanId !== undefined) throw new AmendmentRefused(`Plan ${target.id} was amended since: start a new amendment`);
+    const live = target && amendmentBase(store, plan);
+    if (!live || target.approvedPlanId === undefined) throw new AmendmentRefused(`Plan ${plan.amendsPlanId} is not a live Plan`);
+    const approvedPlanId = target.approvedPlanId;
+    const diff = planDiff(store, live, draft, plan.replanTicketId);
+    if (diff.refused.length > 0) throw new AmendmentRefused(diff.refused.map((r) => r.reason).join('; '));
+    const liveByKey = new Map(live.tickets.map((t) => [t.key, t]));
+    const changed = new Map(diff.changed.map((c) => [c.key, c.fields]));
+    const removed = diff.removed.map((r) => liveByKey.get(r.key)!);
+    try {
+      // Before anything is written, and again just before each issue is written: the
+      // fields an issue's rewrite writes must still read as the baseline (or as this
+      // amendment already wrote them, on a retry). An edit made on GitHub since is
+      // never overwritten: the approval is refused as a conflict.
+      const rewrites: IssueRewrite[] = [
+        ...(diff.spec ? [{ key: 'spec', ref: live.spec, before: live.draft.spec, after: draft.spec }] : []),
+        ...draft.tickets.flatMap((ticket) => {
+          const before = liveByKey.get(ticket.key);
+          return before && changed.get(ticket.key)?.some((f) => f !== 'blockedBy')
+            ? [{ key: ticket.key, ref: before.issue, before, after: ticket }]
+            : [];
+        }),
+      ];
+      const conflictOf = (rewrite: IssueRewrite, issue: Issue) => {
+        const fields = editedOnGitHub(rewrite, issue, store.getPlan(plan.id)!.labelSwaps).map((f) => (f === 'tier' ? 'model label' : f === 'door' ? 'door label' : f));
+        return fields.length === 0 ? [] : [{
+          key: rewrite.key,
+          issueNumber: rewrite.ref.number,
+          reason: `#${rewrite.ref.number} was edited on GitHub (${fields.join(', ')}) since this amendment started: discard it and amend again, so the change starts from GitHub`,
+        }];
+      };
+      const refuse = (conflicts: AmendmentConflict[]): never => {
+        store.setPlanConflicts(plan.id, conflicts);
+        throw new AmendmentRefused(conflicts.map((c) => c.reason).join('; '));
+      };
+      const read = (ref: IssueRef) => github.getIssue(ref.owner, ref.name, ref.number);
+      store.setPlanConflicts(plan.id, []);
+      const precheck = await Promise.all(rewrites.map(async (rewrite) => conflictOf(rewrite, await read(rewrite.ref))));
+      if (precheck.flat().length > 0) refuse(precheck.flat());
+
+      // From the first write on, a refusal leaves the amendment publishing: GitHub has part of it.
+      let started = plan.publicationStarted;
+      const write = <T>(op: () => Promise<T>): Promise<T> => {
+        if (!started) store.markPublicationStarted(plan.id);
+        started = true;
+        return op();
+      };
+      // Only the fields the diff changes are sent; labels are swapped one at a time.
+      for (const rewrite of rewrites) {
+        const issue = await read(rewrite.ref);
+        const conflicts = conflictOf(rewrite, issue);
+        if (conflicts.length > 0) refuse(conflicts);
+        const pending = writtenFields(rewrite).filter((f) => onGitHub(issue, f) !== inText(rewrite.after, f));
+        const text: { title?: string; body?: string } = {};
+        if (pending.includes('title')) text.title = rewrite.after.title;
+        if (pending.includes('body')) {
+          text.body = [rewrite.after.body, ...(issue.body.match(/<!-- t3o:[^>]*-->/g) ?? [])].join('\n\n');
+        }
+        if (text.title !== undefined || text.body !== undefined) await write(() => github.updateIssue(rewrite.ref, text));
+        // A label swap is recorded (exact old and new label) before it starts, adds the
+        // new label before removing the old one, and on a retry removes only the
+        // recorded old label, once the recorded new one is there.
+        for (const field of ['tier', 'door'] as const) {
+          const label = targetLabel(rewrite, field);
+          if (!label || !writtenFields(rewrite).includes(field)) continue;
+          const present = routingLabels(issue, field);
+          let swap = swapOf(store.getPlan(plan.id)!.labelSwaps, rewrite.ref, field);
+          if (!swap) {
+            if (present.length === 1 && present[0] === label) continue; // already done
+            swap = { issue: issueKey(rewrite.ref), field, old: present[0] ?? null, new: label };
+            store.setLabelSwaps(plan.id, [...store.getPlan(plan.id)!.labelSwaps, swap]);
+          }
+          const { old } = swap;
+          if (!present.includes(swap.new)) await write(() => github.addLabels(rewrite.ref, [swap.new]));
+          if (old && old !== swap.new && present.includes(old)) await write(() => github.removeLabel(rewrite.ref, old));
+        }
+      }
+      const issues = new Map<string, IssueRef>();
+      for (const ticket of draft.tickets) {
+        let issue = liveByKey.get(ticket.key)?.issue;
+        if (!issue) {
+          // A retry finds the issue an earlier attempt created by its hidden marker.
+          const marker = planMarker(plan, `ticket=${encodeURIComponent(ticket.key)}`);
+          issue = await github.findIssueByMarker({ owner, name }, marker)
+            ?? await write(() => github.createIssue({ owner, name }, {
+              title: ticket.title, body: `${ticket.body}\n\n${marker}`, labels: [modelLabel(ticket.tier), `door:${ticket.door}`],
+            }));
+          const created = issue;
+          await write(() => github.addSubIssue(live.spec, created));
+        }
+        issues.set(ticket.key, issue);
+      }
+      for (const edge of diff.removedEdges) {
+        await write(() => github.removeBlocker(liveByKey.get(edge.key)!.issue, liveByKey.get(edge.blockedBy)!.issue));
+      }
+      for (const edge of diff.addedEdges) await write(() => github.addBlocker(issues.get(edge.key)!, issues.get(edge.blockedBy)!));
+      // A removed Ticket whose PR merged on GitHub meanwhile stays Merged: the merge wins.
+      const mergedRemoved = new Set<number>();
+      for (const entry of removed) {
+        const prNumber = entry.ticket?.prNumber;
+        if (prNumber != null) {
+          let state = (await github.getPullRequest(owner, name, prNumber)).state;
+          if (state === 'open') {
+            try {
+              await write(() => github.commentOnPullRequest(owner, name, prNumber, 'Closing this pull request because a Plan amendment removed its Ticket.'));
+              await write(() => github.closePullRequest(owner, name, prNumber));
+            } catch (error) {
+              // GitHub refuses to close a PR that merged meanwhile: read it again to tell.
+              state = (await github.getPullRequest(owner, name, prNumber)).state;
+              if (state !== 'merged') throw error;
+            }
+            if (state === 'open') state = (await github.getPullRequest(owner, name, prNumber)).state;
+          }
+          if (state === 'merged') mergedRemoved.add(entry.ticket!.id);
+        }
+        await write(() => github.closeIssue(entry.issue.owner, entry.issue.name, entry.issue.number));
+      }
+
+      // GitHub now holds the amended Plan: read back what the Tickets need.
+      const reads = await Promise.all(draft.tickets.map(async (ticket) => {
+        const issue = issues.get(ticket.key)!;
+        const rewritten = !liveByKey.has(ticket.key) || changed.has(ticket.key);
+        return {
+          ticket,
+          issue: rewritten ? await github.getIssue(owner, name, issue.number) : undefined,
+          blockers: rewritten ? await github.getBlockers(owner, name, issue.number) : undefined,
+        };
+      }));
+      // Only the Re-plan's own Ticket can come back from a Handback (others were refused),
+      // and only when the diff keeps it: a removed one was cancelled and its PR closed above.
+      for (const kept of draft.tickets) {
+        const entry = liveByKey.get(kept.key);
+        const ticket = entry?.ticket && store.getTicket(entry.ticket.id);
+        // A Ticket being cancelled is left alone: its cancellation closes the PR.
+        const requeue = ticket?.state === 'handback' && !ticket.cancellation && ticket.id === plan.replanTicketId;
+        if (requeue && ticket.prNumber !== null && (await github.getPullRequest(owner, name, ticket.prNumber)).state === 'closed') {
+          await github.reopenPullRequest(owner, name, ticket.prNumber);
+          this.labelObservations.set(ticket.id, this.beginLabelRead());
+        }
+      }
+      if (!store.getTargetRepo(repo.id) || store.isTargetRepoRemoving(repo.id)) {
+        throw new Refused(`${owner}/${name} was removed while the amendment was applied`);
+      }
+
+      const ids = store.transaction(() => {
+        const ids = reads.map(({ ticket, issue, blockers }, position) => {
+          const existing = liveByKey.get(ticket.key)?.ticket;
+          if (!existing) {
+            return store.addTicket({
+              repoId: repo.id, issueNumber: issue!.number, title: issue!.title, body: issue!.body,
+              branch: branchName(issue!.number, issue!.title), tier: ticket.tier, door: ticket.door,
+              state: 'waiting', planId: approvedPlanId, planPosition: position, blockers: blockers!,
+            }).id;
+          }
+          const current = store.getTicket(existing.id)!;
+          if (issue) {
+            store.rewriteTicket(current.id, { title: issue.title, body: issue.body, planPosition: position });
+            store.updateTicket(current.id, { tier: ticket.tier, door: ticket.door });
+            store.setBlockers(current.id, blockers!);
+          } else {
+            store.setPlanPosition(current.id, position); // the queue follows the amended order
+          }
+          if (current.state === 'handback' && current.id === plan.replanTicketId) {
+            store.updateTicket(current.id, { state: 'waiting', handbackReason: null, pausedFrom: null, quotaHold: null, fixUp: null });
+          }
+          return current.id;
+        });
+        for (const id of ids) {
+          const state = store.getTicket(id)!.state;
+          if (state === 'waiting' || state === 'ready') store.updateTicket(id, { state: store.unmetBlockers(id) === 0 ? 'ready' : 'waiting' });
+        }
+        for (const entry of removed) {
+          if (entry.ticket && !mergedRemoved.has(entry.ticket.id)) this.endCancelled(store.getTicket(entry.ticket.id)!);
+        }
+        store.savePublishedIssues(plan.id, [live.spec, ...draft.tickets.map((t) => issues.get(t.key)!)]);
+        store.markPlanApproved(plan.id, approvedPlanId);
+        store.markPlanAmended(target.id, plan.id);
+        return ids;
+      });
+      for (const id of [...ids, ...removed.flatMap((t) => (t.ticket ? [t.ticket.id] : []))]) this.emit(id);
+      for (const entry of removed) {
+        const ticket = entry.ticket && store.getTicket(entry.ticket.id)!;
+        if (ticket?.state === 'cancelled') this.track(this.stopCancelledTicket(ticket, repo));
+        if (ticket && mergedRemoved.has(ticket.id)) this.track(this.merged(ticket));
+      }
+      const approved = store.getApprovedPlan(approvedPlanId)!;
+      return { ...approved, spec: live.spec, tickets: ids.map((id) => publicTicket(store.getTicket(id)!)) };
+    } finally {
+      this.schedule();
+    }
+  }
+
+  // Tickets that an amendment being approved rewrites or removes: none starts until the
+  // amendment is applied, so no Run works an issue GitHub already shows rewritten. Read
+  // from the store, so the hold outlasts a failed attempt and a restart until a retry lands.
+  // Before an unfinished amendment is discarded: GitHub is the source of truth for the
+  // Tickets it held, so each takes its issue's text, Model Tier and door labels and its
+  // native blockers (Ready or Waiting decided as at registration), and a Ticket whose
+  // issue the amendment already closed is cancelled.
+  async reconcileAmendment(planId: number): Promise<void> {
+    const { store, github } = this.deps;
+    const held = [...this.amendmentHolds()].filter(([, plan]) => plan === planId).map(([id]) => id);
+    for (const id of held) {
+      const ticket = store.getTicket(id)!;
+      const repo = store.getTargetRepo(ticket.repoId);
+      if (!repo) continue;
+      const issue = await github.getIssue(repo.owner, repo.name, ticket.issueNumber);
+      const blockers = await github.getBlockers(repo.owner, repo.name, ticket.issueNumber);
+      const current = store.getTicket(id)!;
+      if (current.state === 'merged' || current.state === 'cancelled') continue;
+      store.transaction(() => {
+        if (issue.state === 'closed') {
+          this.endCancelled(current);
+          return;
+        }
+        store.syncTicketText(id, { title: issue.title, body: issue.body });
+        const tier = tierFromLabels(issue.labels);
+        const door = doorFromLabels(issue.labels);
+        store.updateTicket(id, { ...(tier ? { tier } : {}), ...(door ? { door } : {}) });
+        store.setBlockers(id, blockers);
+        const { state } = store.getTicket(id)!;
+        if (state === 'waiting' || state === 'ready') store.updateTicket(id, { state: store.unmetBlockers(id) === 0 ? 'ready' : 'waiting' });
+      });
+      this.emit(id);
+      const after = store.getTicket(id)!;
+      if (after.state === 'cancelled') this.track(this.stopCancelledTicket(after, repo));
+    }
+  }
+
+  private amendmentHolds(): Map<number, number> {
+    const { store } = this.deps;
+    const held = new Map<number, number>(); // Ticket id -> the amendment holding it
+    for (const plan of store.listPlans()) {
+      if (plan.status !== 'publishing' || plan.amendsPlanId === undefined || !plan.draft) continue;
+      const live = amendmentBase(store, plan);
+      if (!live) continue;
+      const diff = planDiff(store, live, plan.draft, plan.replanTicketId);
+      const keys = new Set([...diff.changed, ...diff.removed].map((t) => t.key));
+      for (const t of live.tickets) if (t.ticket && keys.has(t.key)) held.set(t.ticket.id, plan.id);
+    }
+    return held;
   }
 
   // Registers an approved Plan: each Ticket waits on its open blockers, and the
@@ -656,6 +979,17 @@ export class Engine {
     if (store.getTicket(id)!.state === 'merged') return;
     this.markCancelled(id);
     await this.stopCancelledTicket(store.getTicket(id)!, repo);
+  }
+
+  // A Ticket an amendment removed, or whose issue it already closed: Cancelled the way
+  // a cancellation ends, so housekeeping sees when it finished and its folders follow
+  // the same rule (a Handback or Taken-over worktree is kept). The caller stops its work
+  // and cleans up with stopCancelledTicket once the transaction is committed.
+  private endCancelled(ticket: StoredTicket): void {
+    const { store, clock } = this.deps;
+    if (ticket.state === 'merged') return; // a merge a poll recorded meanwhile wins
+    if (!ticket.cancellation) store.updateTicket(ticket.id, { cancellation: { from: ticket.state, reason: 'plan' } });
+    store.finishTicket(ticket.id, 'cancelled', clock.now());
   }
 
   private markCancelled(id: number): void {
@@ -1088,7 +1422,10 @@ export class Engine {
     for (const startReview of [...this.waitingReviews.keys()]) startReview();
     const { store } = this.deps;
     const limits = store.parallelLimits();
+    let held: Map<number, number> | undefined;
     for (const ticket of store.readyQueue()) {
+      held ??= this.amendmentHolds();
+      if (held.has(ticket.id)) continue;
       const tier = this.route(ticket);
       if (!tier) {
         store.updateTicket(ticket.id, { pausedFrom: 'ready' });

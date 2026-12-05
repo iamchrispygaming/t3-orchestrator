@@ -26,6 +26,9 @@ The single strong model that plans an idea with the user, writes the spec and sp
 **Plan**
 Everything the Planner produces for one idea: a Spec, its Tickets, the blocking edges between them, each Ticket's Model Tier with a one-line reason, and whether each Ticket is expected to be a One-way or Two-way Ticket. The user approves a Plan as a whole at the plan-approval Checkpoint; until then it exists only in the Orchestrator.
 
+**Amendment**
+A change to an approved Plan, drafted through the Planner and shown as a diff against the live Plan (added, changed and removed Tickets and blocking edges). It touches only Tickets that haven't started (no Run yet), and never overwrites an edit made on GitHub since it began; the user re-approves it, and the diff is then applied on the Target Repo. **Re-plan** is an Amendment started from a handed-back Ticket: the one Amendment that may rewrite that Ticket, and it must.
+
 **Spec**
 The written description of what one Plan builds. Once the Plan is approved, it becomes the parent issue on the Target Repo, with the Plan's Tickets as its sub-issues.
 _Avoid_: PRD, design doc
