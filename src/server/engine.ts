@@ -1942,11 +1942,11 @@ export class Engine {
   }
 
   // The end of the Run this work recorded, if its own outcome is a Handback.
-  private handbackRunEnd(id: number, runsBefore: number): Date | undefined {
+  private handbackRunEnd(id: number, runsBefore: number): string | undefined {
     const runs = this.deps.store.listRuns(id);
     const run = runs.length > runsBefore ? runs.at(-1) : undefined;
     if (!run?.endedAt || !run.outcome || !HANDBACK_RUN_OUTCOMES.has(run.outcome)) return undefined;
-    return new Date(run.endedAt);
+    return run.endedAt;
   }
 
   // Routing at run time: the Ticket's own Model Tier, unless its Agent is near its
@@ -2208,13 +2208,14 @@ export class Engine {
     this.retryBackoff.delete(id);
   }
 
-  // `at`: when it was handed back; a Handback that a Run's own outcome caused takes
-  // that Run's end, so Activity can tell it is already shown by the Run.
-  private handBack(id: number, reason: string, at: Date = this.deps.clock.now()): void {
+  // `byRunEndedAt`: the end of the Run whose own outcome this Handback is, so Activity
+  // can tell the Run's entry already shows it. Home dates it by when it happened.
+  private handBack(id: number, reason: string, byRunEndedAt?: string): void {
     if (frozen(this.deps.store.getTicket(id)!)) return;
     this.pendingMerges.delete(id);
     this.deps.store.transaction(() => this.deps.store.updateTicket(id, {
-      state: 'handback', handbackReason: reason, handedBackAt: at, fixUp: null, refreshes: 0,
+      state: 'handback', handbackReason: reason, handedBackAt: this.deps.clock.now(),
+      handbackRunEndedAt: byRunEndedAt ?? null, fixUp: null, refreshes: 0,
     }));
     this.emit(id);
   }

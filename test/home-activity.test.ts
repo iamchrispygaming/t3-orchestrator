@@ -405,6 +405,31 @@ describe('Home and Activity', () => {
     expect(handbacks[0]).toMatchObject({ kind: 'handback', at: handedBackAt, detail: 'The pull request was closed without merging.' });
   });
 
+  // The Run ends asking for a permission; its partial work is published before the
+  // Handback. A look at Home in between doesn't make the Handback old news.
+  it('marks a Run-caused Handback new when it lands after the last look', async () => {
+    const { api } = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const publishing = github.holdCreatePullRequest();
+    agent.script('run', (req) => {
+      commitFile(req.cwd, 'hello.txt', 'hello\n', 'Add hello.txt');
+      return done({ status: 'needs-permission', reason: 'Need network access' });
+    });
+    const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 7, tier: haiku, door: 'two-way' });
+    await publishing.arrived;
+    clock.lag(minutes(5));
+    const lastLooked = clock.now().toISOString(); // the Run has ended; no Handback yet
+    clock.lag(minutes(1));
+    publishing.release();
+    await until(api, ticket.id, 'handback');
+
+    const home = await api.getHome({ since: lastLooked });
+    expect(home.yourTurn).toMatchObject([{ kind: 'handback', new: true }]);
+    // Still shown once in Activity: through the Run that asked for the permission.
+    const handbacks = (await api.getActivity({ filter: 'handbacks' })).days.flatMap((d) => d.events);
+    expect(handbacks).toHaveLength(1);
+  });
+
   it('compares last-seen times as instants, however they are written', async () => {
     agent.script('run', succeeds).script('review', () => approve());
     const { api } = start();

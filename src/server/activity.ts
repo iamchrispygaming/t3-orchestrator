@@ -169,19 +169,22 @@ function allEvents(records: ActivityRecords): ActivityEvent[] {
 
 // A Ticket handed back now: when (recorded at the Handback; before that was recorded,
 // its last Run or Review), and whether that Run's own outcome already shows it in the feed.
-function handbackOf(ticket: Ticket & { handedBackAt: string | null }, { runs, reviews }: ActivityRecords) {
+function handbackOf(
+  ticket: Ticket & { handedBackAt: string | null; handbackRunEndedAt: string | null },
+  { runs, reviews }: ActivityRecords,
+) {
   if (ticket.state !== 'handback') return undefined;
   const lastRun = runs.findLast((r) => r.ticketId === ticket.id && r.endedAt);
   const lastReview = reviews.findLast((r) => r.ticketId === ticket.id && r.endedAt);
   const last = later(lastRun?.endedAt ?? null, lastReview?.endedAt ?? null);
   const at = ticket.handedBackAt ?? last;
   if (!at) return undefined;
-  // Covered when the Handback came with that Run: recorded at its end (before that
-  // was recorded: nothing else on record since it).
+  // Covered when the Handback was that Run's own outcome, as recorded at the Handback
+  // (before that was recorded: nothing else on record since the Run).
   const byRun = lastRun?.endedAt != null && lastRun.outcome != null && HANDBACK_RUNS.has(lastRun.outcome);
   const coveredByRun = byRun && (ticket.handedBackAt === null
     ? last === lastRun.endedAt
-    : Date.parse(ticket.handedBackAt) === Date.parse(lastRun.endedAt!));
+    : ticket.handbackRunEndedAt !== null && Date.parse(ticket.handbackRunEndedAt) === Date.parse(lastRun.endedAt!));
   return { at, coveredByRun };
 }
 
