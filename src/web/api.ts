@@ -21,6 +21,7 @@ import {
   type ModelTier,
   type RegisterApprovedPlanRequest,
   type RegisterTicketRequest,
+  type RequestChangesRequest,
   type ReplyToPlanRequest,
   type StartPlanRequest,
   type ServerEvent,
@@ -76,6 +77,12 @@ export function createApiClient(fetchFn: FetchFn) {
     },
     async retryTicket(id: number, tier: ModelTier) {
       return ticketSchema.parse(await post(`/api/tickets/${id}/retry`, { tier }));
+    },
+    async mergeTicket(id: number) {
+      return ticketSchema.parse(await post(`/api/tickets/${id}/merge`, {}));
+    },
+    async requestChanges(id: number, req: RequestChangesRequest) {
+      return ticketSchema.parse(await post(`/api/tickets/${id}/request-changes`, req));
     },
     async takeOverTicket(id: number) {
       return takeoverSchema.parse(await post(`/api/tickets/${id}/take-over`, {}));

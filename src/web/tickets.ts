@@ -1,6 +1,7 @@
 // How the UI presents a Ticket: its status pill, whether it needs the user,
 // card order and the actions its card offers.
 import type { ModelTier, Ticket, TicketState } from '../shared/api.ts';
+import type { ApiClient } from './api.ts';
 
 export const STATE_LABELS: Record<TicketState, string> = {
   waiting: 'Waiting',
@@ -58,9 +59,9 @@ export function prUrl(ticket: Ticket): string | null {
 
 export type CardAction = { label: string; run: () => Promise<unknown> };
 
-// The actions a card offers in each state, each one an API call. The API has
-// none yet: merge, request changes, retry, take over, stop and resume arrive
-// with #28, #29, #30 and #33, and their buttons with them.
-export function actionsFor(_ticket: Ticket): CardAction[] {
+// The actions a card offers in each state, each one an API call. Actions that
+// need more input (Request changes' feedback, Retry's tier) live in the drawer.
+export function actionsFor(ticket: Ticket, client: Pick<ApiClient, 'mergeTicket'>): CardAction[] {
+  if (ticket.state === 'awaiting-merge') return [{ label: 'Merge', run: () => client.mergeTicket(ticket.id) }];
   return [];
 }

@@ -101,6 +101,7 @@ export function TicketDrawer({ ticket, onClose }: { ticket: Ticket; onClose: () 
           <p className="text-sm text-amber-300">Review couldn't run</p>
         )}
         <HandbackActions key={ticket.id} ticket={ticket} takeover={detail?.takeover} />
+        {ticket.state === 'awaiting-merge' && <CheckpointActions key={`checkpoint-${ticket.id}`} ticket={ticket} />}
         {ticket.state === 'cancelled' && detail?.keptFolders && (
           <section>
             <p className="mb-1.5 text-sm text-zinc-300">
@@ -252,5 +253,53 @@ function HandbackActions({ ticket, takeover }: { ticket: Ticket; takeover: Ticke
       )}
       {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
     </>
+  );
+}
+
+// At the merge Checkpoint: merge the published head, or send the Ticket back for a
+// same-tier Run with written feedback.
+function CheckpointActions({ ticket }: { ticket: Ticket }) {
+  const [feedback, setFeedback] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function act(action: () => Promise<unknown>) {
+    setBusy(true);
+    setError('');
+    try {
+      await action();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const button = 'rounded-md border border-line px-3 py-1.5 hover:bg-white/10 disabled:opacity-50';
+  return (
+    <section className="space-y-2 text-sm">
+      <div>
+        <button type="button" className={button} disabled={busy} onClick={() => void act(() => api.mergeTicket(ticket.id))}>
+          Merge
+        </button>
+      </div>
+      <textarea
+        aria-label="Feedback for the requested changes"
+        placeholder="What should change before this merges?"
+        className="block min-h-20 w-full rounded-md border border-line bg-[#0c0c0e] p-2"
+        value={feedback}
+        disabled={busy}
+        onChange={(event) => setFeedback(event.target.value)}
+      />
+      <button
+        type="button"
+        className={button}
+        disabled={busy || !feedback.trim()}
+        onClick={() => void act(() => api.requestChanges(ticket.id, { feedback }))}
+      >
+        Request changes
+      </button>
+      {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+    </section>
   );
 }

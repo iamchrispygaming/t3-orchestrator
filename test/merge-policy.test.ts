@@ -4,6 +4,7 @@
 // before the merge call: these tests change GitHub during those reads.
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { RunOutcome } from '../src/server/agent-runner.ts';
 import { NOTIFICATION_BATCH_MS } from '../src/server/needs-you.ts';
 import { GITHUB_POLL_INTERVAL_MS } from '../src/server/poller.ts';
 import { createServer, type Server } from '../src/server/server.ts';
@@ -28,8 +29,11 @@ describe('merging under GitHub\'s branch policy', () => {
   let notifier: FakeNotifier;
   let clock: FakeClock;
   let server: Server;
+  // The Agent's door call on the scripted Run: Two-way unless a test says otherwise.
+  let runCall: Partial<RunOutcome>;
 
   beforeEach(() => {
+    runCall = {};
     const root = createTestFolder();
     github = new FakeGitHub();
     github.addRepo('acme', 'widgets', createBareRemote(root));
@@ -39,7 +43,7 @@ describe('merging under GitHub\'s branch policy', () => {
     clock = new FakeClock('2026-01-01T09:00:00.000Z');
     agent.script('run', (req) => {
       commitFile(req.cwd, 'hello.txt', 'hello\n', 'Add hello.txt');
-      return done();
+      return done(runCall);
     });
     server = createServer({ env: { T3O_DATA_DIR: join(root, 'data') }, github, agentRunner: agent, clock, notifier });
   });
@@ -90,6 +94,25 @@ describe('merging under GitHub\'s branch policy', () => {
     expect((await w.settled(...ended)).state).toBe('merged');
     await w.close();
     expect(pull()).toMatchObject({ merged: true, mergeMethod: 'merge' });
+  });
+
+  // The door is the most cautious of the planned label, the Agent's call and the
+  // reviewer's: any One-way wins, and an unclear or missing call counts as One-way.
+  const { door: _door, ...noDoorCall } = approve();
+  it.each([
+    ['the reviewer calls it One-way', { review: approve({ door: 'one-way' }) }],
+    ['the reviewer calls it unclear', { review: approve({ door: 'unclear' }) }],
+    ['the reviewer makes no door call', { review: noDoorCall as unknown as ReturnType<typeof approve> }],
+    ['the Agent calls it One-way', { run: { door: 'one-way' as const } }],
+    ['the Agent calls it unclear', { run: { door: 'unclear' as const } }],
+  ])('stops a planned Two-way Ticket at the merge Checkpoint when %s', async (_what, calls) => {
+    if ('run' in calls) runCall = calls.run;
+    agent.otherwise('review', () => ('review' in calls ? calls.review : approve()));
+    const w = await register();
+    expect((await w.settled(...ended)).state).toBe('awaiting-merge');
+    await w.close();
+    expect(github.calls.some((c) => c.method === 'mergePullRequest')).toBe(false);
+    expect(pull().merged).toBe(false);
   });
 
   it('stops at the merge Checkpoint when branch policy asks for a human, and never calls merge', async () => {

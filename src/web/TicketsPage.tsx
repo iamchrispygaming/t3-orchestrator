@@ -50,7 +50,20 @@ function TicketCard({
   onOpen: () => void;
 }) {
   const working = ticket.state === 'running' || ticket.state === 'reviewing';
-  const actions = actionsFor(ticket);
+  const actions = actionsFor(ticket, api);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function act(run: () => Promise<unknown>) {
+    setBusy(true);
+    setError('');
+    try {
+      await run();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <div
       role="button"
@@ -97,16 +110,18 @@ function TicketCard({
         {actions.map((action) => (
           <button
             key={action.label}
+            disabled={busy}
             onClick={(e) => {
               e.stopPropagation();
-              void action.run();
+              void act(action.run);
             }}
-            className="rounded-md border border-line2 px-2.5 py-1 text-xs"
+            className="rounded-md border border-line2 px-2.5 py-1 text-xs disabled:opacity-50"
           >
             {action.label}
           </button>
         ))}
       </div>
+      {error && <p role="alert" className="-mt-2 text-xs text-red-300">{error}</p>}
     </div>
   );
 }
