@@ -219,6 +219,7 @@ describe('Refresh when the default branch moves', () => {
 
     git(clone, 'config', '--unset', 'remote.origin.pushurl');
     await poll();
+    await poll(); // the retry comes after a minute's backoff
 
     await until(ticket.id, (t) => t.state === 'merged', 'merged');
     const merged = await api.getTicket(ticket.id);
@@ -250,8 +251,9 @@ describe('Refresh when the default branch moves', () => {
 
     github.failNext('getPullRequestChecks'); // the first retry's CI read times out
     await poll();
+    await poll(); // the first retry, after a minute
     expect((await api.getTicket(ticket.id)).state).toBe('reviewing');
-    await poll();
+    for (let tick = 0; tick < 4; tick++) await poll(); // the next, after a growing backoff
 
     await until(ticket.id, (t) => t.state === 'merged', 'merged');
     expect((await api.getTicket(ticket.id)).reviews).toHaveLength(1);
@@ -372,5 +374,105 @@ describe('Refresh when the default branch moves', () => {
 
     expect((await api.getTicket(ticket.id)).state).toBe('awaiting-merge');
     expect(readFileSync(join(root, 'data', 'repos', 'acme', 'widgets', 'work', '7', 'hello.txt'), 'utf8')).toBe('hello\n');
+  });
+
+  // An approved Two-way Ticket left behind its base, reviewed with the Review held
+  // until the default branch has moved.
+  async function approvedBehind() {
+    agent.otherwise('run', (req) => {
+      commitFile(req.cwd, 'hello.txt', 'hello\n', 'Add hello.txt');
+      return done();
+    });
+    const reviewing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    agent.script('review', async () => {
+      reviewing.resolve();
+      await release.promise;
+      return approve();
+    });
+    const ticket = await register('two-way');
+    await reviewing.promise;
+    const tip = github.moveDefaultBranch('acme', 'widgets', 'other.txt', 'unrelated\n');
+    return { ticket, tip, release: () => release.resolve() };
+  }
+
+  it('retries the merge decision on the rebased head when its first read fails after a clean push', async () => {
+    const { ticket, tip, release } = await approvedBehind();
+    // The first decision's CI read passes; the one on the rebased head times out.
+    const read = github.getPullRequestChecks.bind(github);
+    let calls = 0;
+    vi.spyOn(github, 'getPullRequestChecks').mockImplementation(async (...args) => {
+      if (++calls === 2) throw new Error('GitHub getPullRequestChecks failed: timed out');
+      return read(...args);
+    });
+    release();
+    await untilIdle();
+    expect(contains(tip, BRANCH)).toBe(true); // the clean rebase was pushed
+    expect((await api.getTicket(ticket.id)).state).toBe('reviewing');
+
+    for (let tick = 0; tick < 4; tick++) await poll();
+
+    await until(ticket.id, (t) => t.state === 'merged', 'merged');
+    expect((await api.getTicket(ticket.id)).reviews).toHaveLength(1);
+  });
+
+  it('backs off between merge retries while the rebase push keeps failing', async () => {
+    const { ticket, release } = await approvedBehind();
+    const clone = join(root, 'data', 'repos', 'acme', 'widgets', 'git');
+    git(clone, 'config', 'remote.origin.pushurl', join(root, 'unreachable.git'));
+    release();
+    await untilIdle();
+    const decisions = () => github.calls.filter((c) => c.method === 'getMergePolicy').length;
+    const before = decisions();
+
+    for (let tick = 0; tick < 60; tick++) await poll(); // 30 minutes
+
+    // 1, 2, 4, 8, 15 minutes apart: at most a handful of decisions, not one every 30 s.
+    expect(decisions() - before).toBeLessThanOrEqual(14);
+    expect((await api.getTicket(ticket.id)).state).toBe('reviewing');
+  });
+
+  it('keeps a Request changes made while the poll reads the default branch', async () => {
+    const ticket = await register('one-way');
+    await until(ticket.id, (t) => t.state === 'awaiting-merge', 'the Checkpoint');
+    github.moveDefaultBranch('acme', 'widgets', 'hello.txt', 'hello from main\n'); // a conflict
+    const { RepoWorkspace } = await import('../src/server/workspace.ts');
+    const remoteHeadOf = RepoWorkspace.prototype.remoteHead;
+    vi.spyOn(RepoWorkspace.prototype, 'remoteHead').mockImplementationOnce(async function (this: InstanceType<typeof RepoWorkspace>, branch) {
+      await api.requestChanges(ticket.id, { feedback: 'Say hello to the world.' });
+      return remoteHeadOf.call(this, branch);
+    });
+
+    await poll();
+    await until(ticket.id, (t) => t.runs.length === 2 && t.state !== 'running', 'the Request changes Run ends');
+
+    const runs = agent.calls.filter((c) => c.mode === 'run');
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.instructions).toContain('Say hello to the world.');
+  });
+
+  it('merges from the dashboard after a clean rebase that was being pushed, not a Handback', async () => {
+    const ticket = await register('one-way');
+    await until(ticket.id, (t) => t.state === 'awaiting-merge', 'the Checkpoint');
+    const tip = github.moveDefaultBranch('acme', 'widgets', 'other.txt', 'unrelated\n');
+    const { RepoWorkspace } = await import('../src/server/workspace.ts');
+    const pushOf = RepoWorkspace.prototype.push;
+    let merging: Promise<unknown> | undefined;
+    vi.spyOn(RepoWorkspace.prototype, 'push').mockImplementationOnce(function (this: InstanceType<typeof RepoWorkspace>, branch, expected) {
+      merging = api.mergeTicket(ticket.id); // the user clicks Merge while the rebase is pushed
+      return pushOf.call(this, branch, expected);
+    });
+
+    const merges = vi.spyOn(github, 'mergePullRequest');
+
+    await poll();
+    await vi.waitFor(() => expect(merging).toBeDefined(), { timeout: 15_000 });
+    await merging;
+
+    const after = await api.getTicket(ticket.id);
+    expect(after).toMatchObject({ state: 'merged', handbackReason: null });
+    expect(contains(tip, BRANCH)).toBe(true);
+    // The rebased head was merged, not the one behind the default branch.
+    expect(merges.mock.calls.map((call) => call[4])).toEqual([remoteHead(BRANCH)]);
   });
 });

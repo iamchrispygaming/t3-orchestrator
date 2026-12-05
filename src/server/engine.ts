@@ -315,6 +315,11 @@ export class Engine {
   private retryBackoff = new Map<number, { attempts: number; until: number; cancel: () => void }>();
   // Failed merge decisions in a row, per Ticket, for their retry backoff.
   private mergeAttempts = new Map<number, number>();
+  // Failed syncs (rebase or push) in a row under an approval, for their retry backoff.
+  private syncFailures = new Map<number, number>();
+  // Tickets the user is merging or requesting changes on from the dashboard: no
+  // branch sync starts meanwhile, and the action waits for one in flight.
+  private userActions = new Set<number>();
   private deps: EngineDeps;
   private quota: Quota;
 
@@ -548,6 +553,7 @@ export class Engine {
       await merging;
     } finally {
       if (this.decidingMerge.get(id) === settled) this.decidingMerge.delete(id);
+      this.userActions.delete(id);
     }
     return publicTicket(this.deps.store.getTicket(id)!);
   }
@@ -597,12 +603,16 @@ export class Engine {
   async requestChanges(id: number, feedback: string): Promise<Ticket> {
     const ticket = await this.atMergeCheckpoint(id);
     const { store } = this.deps;
-    const head = ticket.publishedHead;
-    if (ticket.prNumber === null || !head) throw new Refused(`Ticket ${id} has no published pull request`);
-    this.pendingMerges.delete(id);
-    store.transaction(() => store.updateTicket(id, {
-      state: 'ready', fixUp: { head, findings: feedback, requested: true },
-    }));
+    try {
+      const head = ticket.publishedHead;
+      if (ticket.prNumber === null || !head) throw new Refused(`Ticket ${id} has no published pull request`);
+      this.pendingMerges.delete(id);
+      store.transaction(() => store.updateTicket(id, {
+        state: 'ready', fixUp: { head, findings: feedback, requested: true },
+      }));
+    } finally {
+      this.userActions.delete(id);
+    }
     this.emit(id);
     this.schedule();
     return publicTicket(store.getTicket(id)!);
@@ -613,15 +623,20 @@ export class Engine {
   private async atMergeCheckpoint(id: number): Promise<StoredTicket> {
     const { store } = this.deps;
     if (!store.getTicket(id)) throw new NotFound(`no Ticket ${id}`);
-    for (let deciding = this.decidingMerge.get(id); deciding; deciding = this.decidingMerge.get(id)) {
-      await deciding.catch(() => undefined);
+    for (;;) {
+      const busy = this.decidingMerge.get(id) ?? this.syncing.get(id);
+      if (!busy) break;
+      await busy.catch(() => undefined);
     }
+    if (this.userActions.has(id)) throw new Refused(`Ticket ${id} is already being merged or changed`);
     const ticket = store.getTicket(id)!;
     if (ticket.cancellation || this.cancelling.has(id)) throw new Refused(`Ticket ${id} is being cancelled`);
     if (ticket.state !== 'awaiting-merge') throw new Refused(`Ticket ${id} is not Awaiting merge`);
     if (!store.getTargetRepo(ticket.repoId) || store.isTargetRepoRemoving(ticket.repoId)) {
       throw new Refused('The Target Repo was removed');
     }
+    // Registered with no await after the checks; the caller releases it.
+    this.userActions.add(id);
     return ticket;
   }
 
@@ -1566,6 +1581,7 @@ export class Engine {
       this.retryMergeDecision(id, prNumber, head);
       return;
     }
+    if (outcome) this.syncFailures.delete(id);
     const current = this.deps.store.getTicket(id)!;
     if (outcome === 'up-to-date' && current.state === 'reviewing' && !frozen(current) && !this.cancelling.has(ticket.id)) {
       this.awaitMerge(current, 'Awaiting merge');
@@ -1580,18 +1596,17 @@ export class Engine {
       !this.cancelling.has(id) && !this.stopping.signal.aborted;
   }
 
-  // Decides the merge again after MERGE_RECHECK_MS, and again after that for as long
-  // as the decision itself fails (GitHub or git unreachable) while it still stands.
+  // A sync under an approval failed (git or the network): the merge is decided again
+  // after a backoff that grows while syncs keep failing (1, 2, 4, 8, then 15 minutes),
+  // and a failed decision is retried like any other (#64).
   private retryMergeDecision(id: number, prNumber: number, head: string): void {
     this.syncedAt.delete(`${id}:${head}`);
+    const attempts = (this.syncFailures.get(id) ?? 0) + 1;
+    this.syncFailures.set(id, attempts);
     this.mergeRechecks.get(id)?.();
-    const cancel = this.deps.clock.setTimer(MERGE_RECHECK_MS, () => {
+    const cancel = this.deps.clock.setTimer(retryDelay(attempts), () => {
       this.mergeRechecks.delete(id);
-      this.track(this.decideMerge(id, prNumber, head).catch((error) => {
-        if (!this.retryingMerge(id, head)) throw error;
-        this.deps.log('Could not decide the merge; trying again shortly', error);
-        if (!this.mergeRechecks.has(id)) this.retryMergeDecision(id, prNumber, head);
-      }));
+      this.track(this.decideMergeRetrying(id, prNumber, head));
     });
     this.mergeRechecks.set(id, cancel);
   }
@@ -1604,6 +1619,8 @@ export class Engine {
   private syncBranch(id: number, decide: boolean): Promise<SyncOutcome | undefined> {
     const running = this.syncing.get(id);
     if (running) return running;
+    // A dashboard Merge or Request changes owns the Ticket meanwhile.
+    if (this.userActions.has(id)) return Promise.resolve(undefined);
     const work = this.syncBranchNow(id, decide).finally(() => this.syncing.delete(id));
     this.syncing.set(id, work);
     return work;
@@ -1615,6 +1632,9 @@ export class Engine {
     const repo = store.getTargetRepo(ticket.repoId);
     const { prNumber, publishedHead } = ticket;
     if (!repo || store.isTargetRepoRemoving(repo.id) || prNumber === null || publishedHead === null) return undefined;
+    // Only a Ticket under an approved merge decision or at the Checkpoint: one the user
+    // sent back for changes since the poll listed it is left alone.
+    if (ticket.state !== 'reviewing' && ticket.state !== 'awaiting-merge') return undefined;
     const unchanged = () => {
       const current = store.getTicket(id)!;
       return !frozen(current) && !this.cancelling.has(id) && !this.stopping.signal.aborted &&
@@ -1651,7 +1671,8 @@ export class Engine {
     if (pending) this.pendingMerges.set(id, { ...pending, head });
     if (decide) {
       await this.decidingMerge.get(id);
-      await this.decideMerge(id, prNumber, head);
+      // On the new head: a GitHub error here is retried with backoff, not dropped.
+      await this.decideMergeRetrying(id, prNumber, head);
     }
     return 'rebased';
   }
