@@ -80,7 +80,8 @@ export class Housekeeping {
     // Deleting is idempotent, so a log already gone costs one missing-file check a day.
     for (const planId of store.plansFinishedBefore(cutoff)) {
       if (this.stopped) return;
-      await deletePlannerLog(dataFolder, planId);
+      // One log that can't be deleted (locked on Windows) must not keep the others past retention.
+      await deletePlannerLog(dataFolder, planId).catch((error) => this.deps.log(`Could not delete the Planner log of Plan ${planId}`, error));
     }
     for (const ticketId of store.mergedTicketIdsOnLiveRepos()) {
       if (this.stopped) return;

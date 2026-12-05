@@ -280,6 +280,27 @@ describe('housekeeping', () => {
       expect(await api.getPlan(plan.id)).toEqual(before);
     });
 
+    it("go for every expired Plan even when one Plan's log can't be deleted", async () => {
+      const api = start();
+      const first = await draftPlan(api, ['first']);
+      const { tickets: firstTickets } = await api.approvePlan(first.id);
+      await reached(api, firstTickets.map((t) => t.id), ['merged']);
+      agent.script('plan', () => drafted({ spec: { title: 'Farewells', body: 'Say bye.' }, tickets: [ticketDraft('second')] }));
+      const second = await api.startPlan({ repoId: firstTickets[0]!.repoId, idea: 'Say bye.' });
+      await vi.waitFor(async () => expect((await api.getPlan(second.id)).status).toBe('drafted'), { timeout: 10_000 });
+      const { tickets: secondTickets } = await api.approvePlan(second.id);
+      await reached(api, secondTickets.map((t) => t.id), ['merged']);
+      // The first Plan's log can't be deleted (here: a non-empty folder in its place).
+      rmSync(plannerLog(first.id));
+      mkdirSync(plannerLog(first.id));
+      writeFileSync(join(plannerLog(first.id), 'locked'), '');
+
+      await clock.advance(days(30));
+
+      expect(existsSync(plannerLog(second.id))).toBe(false);
+      expect(existsSync(plannerLog(first.id))).toBe(true);
+    });
+
     it('go after retention once the Plan is cancelled', async () => {
       const api = start();
       const plan = await draftPlan(api, ['first']);
