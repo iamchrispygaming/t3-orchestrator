@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { GITHUB_POLL_INTERVAL_MS } from '../src/server/poller.ts';
@@ -10,7 +10,7 @@ import { FakeClock } from './support/fake-clock.ts';
 import { FakeGitHub } from './support/fake-github.ts';
 import { FakeNotifier } from './support/fake-notifier.ts';
 import { commitFile, createBareRemote, git } from './support/git.ts';
-import { untilTrue } from './support/idle.ts';
+import { untilIdle, untilTrue } from './support/idle.ts';
 import { createTestFolder } from './support/test-folder.ts';
 
 const tier: ModelTier = { agent: 'claude', model: 'haiku', effort: 'medium' };
@@ -441,4 +441,156 @@ it('hands back a restarted Review whose PR closes, and does not review it again 
   expect(snapshot.find((t) => t.id === ticket.id)).toMatchObject({ state: 'handback' });
   expect(agent.calls.filter((call) => call.mode === 'review')).toHaveLength(2);
   expect(github.pulls('acme', 'widgets')).toMatchObject([{ merged: false }]);
+});
+
+it('starts a re-routed Ready Ticket once, in its prepared worktree, after restart', async () => {
+  const codex: ModelTier = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'low' };
+  for (const number of [1, 2]) {
+    github.addIssue('acme', 'widgets', { number, title: `Ticket ${number}`, body: 'Keep Codex busy.' });
+  }
+  github.addIssue('acme', 'widgets', {
+    number: 3, title: 'Ticket 3', body: 'Use the notes.', labels: ['model:codex:gpt-6.2-sol/low'],
+  });
+  // Both Codex slots stay busy until the server stops.
+  agent.script('run', hang);
+  agent.script('run', hang);
+  const started: { cwd: string; notes: string; untracked: string }[] = [];
+  agent.otherwise('run', (req) => {
+    if (basename(req.cwd) === '3') {
+      started.push({
+        cwd: req.cwd,
+        notes: readFileSync(join(req.cwd, 'notes.txt'), 'utf8'),
+        untracked: git(req.cwd, 'ls-files', '--others', '--exclude-standard'),
+      });
+    }
+    commitFile(req.cwd, `issue-${basename(req.cwd)}.txt`, 'done\n', 'Complete the work');
+    return done();
+  });
+
+  const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+  for (const issueNumber of [1, 2]) await api.registerTicket({ repoId: repo.id, issueNumber, tier: codex, door: 'two-way' });
+  await untilTrue(() => agent.calls.filter((call) => call.mode === 'run').length === 2, 'both Codex slots are busy');
+  // Prepared on Claude, re-routed by its label to Codex, whose slots are full: back to Ready.
+  const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 3, tier, door: 'two-way' });
+  await untilEvent((event) => event.type === 'ticket' && event.ticket.id === ticket.id && event.ticket.state === 'running');
+  await untilEvent((event) => event.type === 'ticket' && event.ticket.id === ticket.id && event.ticket.state === 'ready');
+  expect(await api.getTicket(ticket.id)).toMatchObject({ state: 'ready', runs: [] });
+  const worktree = join(root, 'data', 'repos', 'acme', 'widgets', 'work', '3');
+  expect(git(worktree, 'symbolic-ref', '--short', 'HEAD')).toBe(ticket.branch);
+  writeFileSync(join(worktree, 'notes.txt'), 'local work\n');
+  await stop();
+
+  await start(); // the restart frees the slots; no API command follows
+  expect(await settledState(ticket.id)).toBe('merged');
+  expect((await api.getTicket(ticket.id)).runs.map((run) => [run.tier, run.outcome])).toEqual([[codex, 'done']]);
+  expect(started).toEqual([{ cwd: worktree, notes: 'local work\n', untracked: 'notes.txt' }]);
+});
+
+it("never starts in another checkout that took a prepared worktree's path; that checkout is set aside", async () => {
+  const codex: ModelTier = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'low' };
+  for (const number of [1, 2]) github.addIssue('acme', 'widgets', { number, title: `Ticket ${number}`, body: 'Keep Codex busy.' });
+  github.addIssue('acme', 'widgets', { number: 3, title: 'Ticket 3', body: 'Do it.', labels: ['model:codex:gpt-6.2-sol/low'] });
+  agent.script('run', hang);
+  agent.script('run', hang);
+  const started: { cwd: string; files: string[] }[] = [];
+  agent.otherwise('run', (req) => {
+    if (basename(req.cwd) === '3') started.push({ cwd: req.cwd, files: readdirSync(req.cwd).sort() });
+    commitFile(req.cwd, `issue-${basename(req.cwd)}.txt`, 'done\n', 'Complete the work');
+    return done();
+  });
+
+  const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+  for (const issueNumber of [1, 2]) await api.registerTicket({ repoId: repo.id, issueNumber, tier: codex, door: 'two-way' });
+  await untilTrue(() => agent.calls.filter((call) => call.mode === 'run').length === 2, 'both Codex slots are busy');
+  const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 3, tier, door: 'two-way' });
+  await untilEvent((event) => event.type === 'ticket' && event.ticket.id === ticket.id && event.ticket.state === 'running');
+  await untilEvent((event) => event.type === 'ticket' && event.ticket.id === ticket.id && event.ticket.state === 'ready');
+  const worktree = join(root, 'data', 'repos', 'acme', 'widgets', 'work', '3');
+  expect(existsSync(join(worktree, '.git'))).toBe(true);
+  await stop();
+  // The prepared worktree is moved away by hand and the user's own checkout takes its
+  // path: the clone still lists the old path for the Ticket's branch.
+  renameSync(worktree, `${worktree}-moved`);
+  mkdirSync(worktree);
+  git(worktree, 'init', '-q', '-b', ticket.branch);
+  writeFileSync(join(worktree, 'mine.txt'), 'my own work\n');
+
+  await start();
+  expect(await settledState(ticket.id)).toBe('merged');
+  expect(started).toEqual([{ cwd: worktree, files: ['.git', 'README.md'] }]);
+  expect(readFileSync(join(`${worktree}.orphaned-1`, 'mine.txt'), 'utf8')).toBe('my own work\n');
+});
+
+it("never reuses a copied .git pointer to a worktree git has moved elsewhere", async () => {
+  const codex: ModelTier = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'low' };
+  for (const number of [1, 2]) github.addIssue('acme', 'widgets', { number, title: `Ticket ${number}`, body: 'Keep Codex busy.' });
+  github.addIssue('acme', 'widgets', { number: 3, title: 'Ticket 3', body: 'Do it.', labels: ['model:codex:gpt-6.2-sol/low'] });
+  agent.script('run', hang);
+  agent.script('run', hang);
+  const started: string[] = [];
+  agent.otherwise('run', (req) => {
+    if (basename(req.cwd) === '3') started.push(req.cwd);
+    commitFile(req.cwd, `issue-${basename(req.cwd)}.txt`, 'done\n', 'Complete the work');
+    return done();
+  });
+
+  const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+  for (const issueNumber of [1, 2]) await api.registerTicket({ repoId: repo.id, issueNumber, tier: codex, door: 'two-way' });
+  await untilTrue(() => agent.calls.filter((call) => call.mode === 'run').length === 2, 'both Codex slots are busy');
+  const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 3, tier, door: 'two-way' });
+  await untilEvent((event) => event.type === 'ticket' && event.ticket.id === ticket.id && event.ticket.state === 'running');
+  await untilEvent((event) => event.type === 'ticket' && event.ticket.id === ticket.id && event.ticket.state === 'ready');
+  const worktree = join(root, 'data', 'repos', 'acme', 'widgets', 'work', '3');
+  await stop();
+  // git moves the worktree elsewhere; its `.git` pointer file is copied back to the old path.
+  const moved = join(root, 'moved-3');
+  git(join(root, 'data', 'repos', 'acme', 'widgets', 'git'), 'worktree', 'move', worktree, moved);
+  mkdirSync(worktree);
+  copyFileSync(join(moved, '.git'), join(worktree, '.git'));
+  const before = { status: git(moved, 'status', '--porcelain'), head: git(moved, 'rev-parse', 'HEAD') };
+
+  await start();
+  await untilTrue(() => existsSync(`${worktree}.orphaned-1`), 'the copied pointer is set aside');
+  await untilIdle();
+  // Nothing staged or committed through the copied pointer.
+  expect({ status: git(moved, 'status', '--porcelain'), head: git(moved, 'rev-parse', 'HEAD') }).toEqual(before);
+});
+
+it('gives a persisted Ready Ticket with no prepared worktree a fresh one after restart', async () => {
+  for (const number of [1, 2]) {
+    github.addIssue('acme', 'widgets', { number, title: `Ticket ${number}`, body: 'Complete the work.' });
+  }
+  agent.script('run', hang); // keeps the one Claude slot busy until the server stops
+  const started: { cwd: string; files: string[]; head: string }[] = [];
+  agent.otherwise('run', (req) => {
+    if (basename(req.cwd) === '2') {
+      started.push({ cwd: req.cwd, files: readdirSync(req.cwd).sort(), head: git(req.cwd, 'log', '-1', '--format=%s') });
+    }
+    commitFile(req.cwd, `issue-${basename(req.cwd)}.txt`, 'done\n', 'Complete the work');
+    return done();
+  });
+
+  const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+  await api.updateParallelLimits({ claude: 1 });
+  await api.registerTicket({ repoId: repo.id, issueNumber: 1, tier, door: 'two-way' });
+  await untilTrue(() => agent.calls.some((call) => call.mode === 'run'), 'the Claude slot is busy');
+  const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 2, tier, door: 'two-way' });
+  expect(await api.getTicket(ticket.id)).toMatchObject({ state: 'ready', runs: [] });
+  const worktree = join(root, 'data', 'repos', 'acme', 'widgets', 'work', '2');
+  expect(existsSync(worktree)).toBe(false);
+  await stop();
+  // While stopped, the default branch moves on, and a crash during setup left a folder
+  // at the Ticket's worktree path that git does not know as a worktree.
+  const seed = join(root, 'seed');
+  commitFile(seed, 'CHANGELOG.md', 'newer\n', 'Move main on');
+  git(seed, 'push', join(root, 'remote.git'), 'main');
+  mkdirSync(worktree, { recursive: true });
+  writeFileSync(join(worktree, 'leftover.txt'), 'half-made checkout\n');
+
+  await start();
+  expect(await settledState(ticket.id)).toBe('merged');
+  expect((await api.getTicket(ticket.id)).runs.map((run) => [run.tier, run.outcome])).toEqual([[tier, 'done']]);
+  expect(started).toEqual([{ cwd: worktree, files: ['.git', 'CHANGELOG.md', 'README.md'], head: 'Move main on' }]);
+  // The leftover folder is set aside beside it, never deleted: it may hold the user's work.
+  expect(readFileSync(join(`${worktree}.orphaned-1`, 'leftover.txt'), 'utf8')).toBe('half-made checkout\n');
 });

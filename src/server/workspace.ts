@@ -1,9 +1,9 @@
 // The repo workspace: per Target Repo a bare clone, per-Ticket worktrees and
 // scratch folders, under `<data>/repos/<owner>/<repo>/{git,work/<n>,scratch/<n>}`.
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { mkdir, readFile, rename, rm, rmdir } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { assertDataPath, repoFolder } from './data-folder.ts';
 
@@ -98,19 +98,64 @@ export class RepoWorkspace {
       assertDataPath(this.dataFolder, scratch);
       assertDataPath(this.dataFolder, join(this.gitDir, 'worktrees'));
       if (existsSync(worktree)) {
-        if (!reset) {
-          const checkedOut = await git(worktree, 'symbolic-ref', '--short', 'HEAD');
-          if (checkedOut !== branch) throw new Error(`Expected ${branch} in ${worktree}, found ${checkedOut}`);
+        // Rediscovered from git, so a checkout prepared before a restart is kept too.
+        const checkedOut = await this.ownCheckout(worktree);
+        if (checkedOut === undefined) {
+          // Not a checkout of this clone (a crash during setup, or someone else's): never
+          // deleted, since it may hold the user's only copy of some work. Set aside instead.
+          await this.setAside(worktree);
+        } else if (!reset) {
+          if (checkedOut !== branch) throw new Error(`Expected ${branch} in ${worktree}, found ${checkedOut ?? 'a detached HEAD'}`);
           await mkdir(scratch, { recursive: true });
           return folders;
+        } else {
+          await git(this.gitDir, 'worktree', 'remove', '--force', worktree);
         }
-        await git(this.gitDir, 'worktree', 'remove', '--force', worktree);
       }
       await git(this.gitDir, 'worktree', 'prune');
       await git(this.gitDir, 'worktree', 'add', '-B', branch, worktree, base ?? `origin/${defaultBranch}`);
       await mkdir(scratch, { recursive: true });
       return folders;
     });
+  }
+
+  // The branch checked out in `path` if the folder itself is a worktree of this clone,
+  // asked from inside it (a stale registration in the clone can name a path that now
+  // holds another checkout): null for a detached HEAD, undefined if it isn't one.
+  private async ownCheckout(path: string): Promise<string | null | undefined> {
+    if (!existsSync(join(path, '.git'))) return undefined; // never let git look in a parent folder
+    try {
+      const top = await git(path, 'rev-parse', '--show-toplevel');
+      const common = await git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+      if (comparablePath(top) !== comparablePath(path) || comparablePath(common) !== comparablePath(this.gitDir)) return undefined;
+      // The clone's own record of this worktree must point back here: a `.git` file
+      // copied from a worktree that was moved elsewhere passes the checks above.
+      const admin = await git(path, 'rev-parse', '--path-format=absolute', '--git-dir');
+      // Relative when worktree.useRelativePaths is on: relative to the admin folder.
+      const registered = resolve(admin, (await readFile(join(admin, 'gitdir'), 'utf8')).trim());
+      if (comparablePath(registered) !== comparablePath(join(path, '.git'))) return undefined;
+    } catch {
+      return undefined;
+    }
+    const ref = await git(path, 'symbolic-ref', '-q', 'HEAD').catch(() => '');
+    return ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : null;
+  }
+
+  // Moves a folder that isn't ours out of a Ticket's path, beside it as
+  // `<path>.orphaned-<n>`; an empty one is just removed.
+  private async setAside(path: string): Promise<void> {
+    try {
+      await rmdir(path); // never recursive: a file saved meanwhile makes this fail, not vanish
+      return;
+    } catch {
+      // Not empty (or not removable): set it aside whole.
+    }
+    let n = 1;
+    while (existsSync(`${path}.orphaned-${n}`)) n++;
+    const aside = `${path}.orphaned-${n}`;
+    assertDataPath(this.dataFolder, aside);
+    assertDataPath(this.dataFolder, path);
+    await rename(path, aside);
   }
 
   // A quota retry continues the Ticket's work, including unpublished commits.
@@ -211,6 +256,18 @@ export class RepoWorkspace {
       return git(this.gitDir, 'rev-parse', ref);
     });
   }
+}
+
+// Git prints worktree paths with forward slashes, and Windows ignores case and accepts
+// short (8.3) names: resolve both sides to the same spelling before comparing.
+function comparablePath(path: string): string {
+  let resolved = resolve(path);
+  try {
+    resolved = realpathSync.native(resolved);
+  } catch {
+    // A worktree whose folder is gone (prunable) can't match an existing folder anyway.
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 // The remote branch is no longer where the Orchestrator left it: someone else pushed.
