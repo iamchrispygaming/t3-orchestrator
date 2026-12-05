@@ -522,7 +522,9 @@ export class OctokitGitHub implements GitHub {
     await this.rest('PATCH /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo: name, issue_number: number, ...fields });
   }
 
+  // A label the repo has never had is created first, as for a new issue.
   async addLabels({ owner, name, number }: IssueRef, labels: string[]): Promise<void> {
+    for (const label of labels) await this.ensureLabel(owner, name, label);
     await this.rest('POST /repos/{owner}/{repo}/issues/{issue_number}/labels', { owner, repo: name, issue_number: number, labels });
   }
 

@@ -511,6 +511,11 @@ describe('the client over HTTP', () => {
       if (request.method === 'GET' && path === '/repos/me/app/issues/9') return json(200, { id: 9009, number: 9 });
       // Already gone: removing it again (a retry) is done, not an error.
       if (request.method === 'DELETE' && path.endsWith('/labels/model:claude-haiku')) return json(404, { message: 'Label does not exist' });
+      // The repo has never had this label: it is created before it is attached.
+      if (request.method === 'GET' && path === '/repos/me/app/labels/door:one-way') return json(404, { message: 'Not Found' });
+      if (request.method === 'DELETE' && path.endsWith('/blocked_by/9009') && sent.filter((r) => r.path === path).length > 1) {
+        return json(404, { message: 'Not Found' }); // the retry after a lost answer
+      }
       return json(200, {});
     }));
     const issue = { owner: 'me', name: 'app', number: 7 };
@@ -519,11 +524,16 @@ describe('the client over HTTP', () => {
     await github.removeLabel(issue, 'door:two-way');
     await github.removeLabel(issue, 'model:claude-haiku');
     await github.removeBlocker(issue, { owner: 'me', name: 'app', number: 9 });
+    await github.removeBlocker(issue, { owner: 'me', name: 'app', number: 9 });
     expect(sent).toEqual([
       { method: 'PATCH', path: '/repos/me/app/issues/7', body: { title: 'New title' } },
+      { method: 'GET', path: '/repos/me/app/labels/door:one-way', body: null },
+      { method: 'POST', path: '/repos/me/app/labels', body: { name: 'door:one-way', color: 'fbca04' } },
       { method: 'POST', path: '/repos/me/app/issues/7/labels', body: { labels: ['door:one-way'] } },
       { method: 'DELETE', path: '/repos/me/app/issues/7/labels/door:two-way', body: null },
       { method: 'DELETE', path: '/repos/me/app/issues/7/labels/model:claude-haiku', body: null },
+      { method: 'GET', path: '/repos/me/app/issues/9', body: null },
+      { method: 'DELETE', path: '/repos/me/app/issues/7/dependencies/blocked_by/9009', body: null },
       { method: 'GET', path: '/repos/me/app/issues/9', body: null },
       { method: 'DELETE', path: '/repos/me/app/issues/7/dependencies/blocked_by/9009', body: null },
     ]);
