@@ -176,8 +176,12 @@ function handbackOf(ticket: Ticket & { handedBackAt: string | null }, { runs, re
   const last = later(lastRun?.endedAt ?? null, lastReview?.endedAt ?? null);
   const at = ticket.handedBackAt ?? last;
   if (!at) return undefined;
-  // Covered only when the Handback came with that Run: nothing else on record since it.
-  const coveredByRun = last === lastRun?.endedAt && lastRun.outcome != null && HANDBACK_RUNS.has(lastRun.outcome);
+  // Covered when the Handback came with that Run: recorded at its end (before that
+  // was recorded: nothing else on record since it).
+  const byRun = lastRun?.endedAt != null && lastRun.outcome != null && HANDBACK_RUNS.has(lastRun.outcome);
+  const coveredByRun = byRun && (ticket.handedBackAt === null
+    ? last === lastRun.endedAt
+    : Date.parse(ticket.handedBackAt) === Date.parse(lastRun.endedAt!));
   return { at, coveredByRun };
 }
 

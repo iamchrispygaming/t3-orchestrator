@@ -74,6 +74,8 @@ const MERGE_RECHECK_MS = 30_000;
 const RETRY_BACKOFF_MS = 60_000;
 const RETRY_BACKOFF_CAP_MS = 15 * 60_000;
 const retryDelay = (attempts: number) => Math.min(RETRY_BACKOFF_MS * 2 ** (attempts - 1), RETRY_BACKOFF_CAP_MS);
+// Run outcomes that are themselves a Handback (Activity shows them through the Run).
+const HANDBACK_RUN_OUTCOMES: ReadonlySet<RunOutcomeKind> = new Set<RunOutcomeKind>(['stopped', 'needs-permission', 'ci-timed-out']);
 const HEAD_MOVED = 'The pull request changed on GitHub after the Run published its commits.';
 const PR_CLOSED = 'The pull request was closed without merging.';
 const retargeted = (base: string, defaultBranch: string) =>
@@ -1928,14 +1930,23 @@ export class Engine {
     this.track(work);
   }
 
-  private async resolveStop(ticket: StoredTicket, signal: AbortSignal): Promise<void> {
+  private async resolveStop(ticket: StoredTicket, signal: AbortSignal, runsBefore?: number): Promise<void> {
     // A cancellation decides the outcome itself.
     if (signal.reason === 'cancelled' || frozen(this.deps.store.getTicket(ticket.id)!)) return;
     if (signal.reason === 'merged') {
       await this.merged(ticket);
     } else {
-      this.handBack(ticket.id, signal.reason === 'closed' ? PR_CLOSED : RUN_STOPPED);
+      const at = runsBefore === undefined ? undefined : this.handbackRunEnd(ticket.id, runsBefore);
+      this.handBack(ticket.id, signal.reason === 'closed' ? PR_CLOSED : RUN_STOPPED, at);
     }
+  }
+
+  // The end of the Run this work recorded, if its own outcome is a Handback.
+  private handbackRunEnd(id: number, runsBefore: number): Date | undefined {
+    const runs = this.deps.store.listRuns(id);
+    const run = runs.length > runsBefore ? runs.at(-1) : undefined;
+    if (!run?.endedAt || !run.outcome || !HANDBACK_RUN_OUTCOMES.has(run.outcome)) return undefined;
+    return new Date(run.endedAt);
   }
 
   // Routing at run time: the Ticket's own Model Tier, unless its Agent is near its
@@ -2130,9 +2141,10 @@ export class Engine {
       this.freeSlot(ticket.tier.agent);
       return;
     }
+    const runsBefore = store.listRuns(id).length;
     const end = await this.run(id, repo, signal);
     if (signal.aborted) {
-      await this.resolveStop(ticket, signal);
+      await this.resolveStop(ticket, signal, runsBefore);
       return;
     }
     if (frozen(store.getTicket(id)!)) return;
@@ -2160,7 +2172,7 @@ export class Engine {
         }
         return;
       case 'handback':
-        this.handBack(id, end.reason);
+        this.handBack(id, end.reason, this.handbackRunEnd(id, runsBefore));
         return;
       case 'succeeded': {
         const current = store.getTicket(id)!;
@@ -2196,11 +2208,13 @@ export class Engine {
     this.retryBackoff.delete(id);
   }
 
-  private handBack(id: number, reason: string): void {
+  // `at`: when it was handed back; a Handback that a Run's own outcome caused takes
+  // that Run's end, so Activity can tell it is already shown by the Run.
+  private handBack(id: number, reason: string, at: Date = this.deps.clock.now()): void {
     if (frozen(this.deps.store.getTicket(id)!)) return;
     this.pendingMerges.delete(id);
     this.deps.store.transaction(() => this.deps.store.updateTicket(id, {
-      state: 'handback', handbackReason: reason, handedBackAt: this.deps.clock.now(), fixUp: null, refreshes: 0,
+      state: 'handback', handbackReason: reason, handedBackAt: at, fixUp: null, refreshes: 0,
     }));
     this.emit(id);
   }

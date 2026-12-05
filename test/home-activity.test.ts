@@ -371,6 +371,40 @@ describe('Home and Activity', () => {
     expect(handbacks).toMatchObject([{ kind: 'handback', at: handedBackAt }]);
   });
 
+  // The stopped Run shows the first Handback; a later one, with no Run since (the
+  // Retry still queued), is listed on its own.
+  it('lists a second Handback that no Run of its own explains', async () => {
+    const { api } = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    await api.updateParallelLimits({ claude: 1 });
+    agent.script('run', (req) => {
+      github.setChecks('acme', 'widgets', 'pending'); // the Run waits on CI
+      commitFile(req.cwd, 'hello.txt', 'hello\n', 'Add hello.txt');
+      return done();
+    });
+    const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 7, tier: haiku, door: 'two-way' });
+    await untilTrue(async () => (await api.getTicket(ticket.id)).prNumber !== null, 'the PR');
+    await api.stopTicket(ticket.id);
+    await until(api, ticket.id, 'handback');
+
+    // Ticket 8 holds the only slot, so the Retry stays queued.
+    agent.script('run', (req) => hang(req));
+    const other = await api.registerTicket({ repoId: repo.id, issueNumber: 8, tier: haiku, door: 'two-way' });
+    await until(api, other.id, 'running');
+    await api.retryTicket(ticket.id, haiku);
+    await until(api, ticket.id, 'ready');
+
+    clock.lag(24 * minutes(60)); // the next day
+    await github.closePullRequest('acme', 'widgets', (await api.getTicket(ticket.id)).prNumber!);
+    await untilIdle();
+    await clock.advance(GITHUB_POLL_INTERVAL_MS);
+    await until(api, ticket.id, 'handback');
+    const handedBackAt = clock.now().toISOString();
+
+    const handbacks = (await api.getActivity({ filter: 'handbacks' })).days.flatMap((d) => d.events);
+    expect(handbacks[0]).toMatchObject({ kind: 'handback', at: handedBackAt, detail: 'The pull request was closed without merging.' });
+  });
+
   it('compares last-seen times as instants, however they are written', async () => {
     agent.script('run', succeeds).script('review', () => approve());
     const { api } = start();
