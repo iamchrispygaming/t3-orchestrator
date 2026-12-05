@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GITHUB_POLL_INTERVAL_MS } from '../src/server/poller.ts';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { Door, ModelTier, Ticket } from '../src/shared/api.ts';
@@ -279,6 +279,51 @@ describe('following GitHub by polling', () => {
     expect((await api.getTicket(first!.id)).state).toBe('merged');
     expect(github.pulls('acme', 'widgets').find((pr) => pr.number === prNumber)!.comments)
       .not.toContainEqual(expect.stringMatching(/plan.*cancelled/i));
+  });
+
+  // A failed approved merge decision is retried later (#64); a Cancel Plan that can't
+  // close the PR leaves its cancellation recorded for the next poll. The retry must
+  // honour that record, though the Ticket's issue is still open.
+  it('never merges a Ticket from a merge retry once its Plan cancellation has started', async () => {
+    const repo = await addRepo('widgets');
+    agent.script('plan', () => drafted({
+      spec: { title: 'Greetings', body: 'Say hello.' },
+      tickets: [{ key: 'first', title: 'first', body: 'Say hello.', tier: haiku, tierReason: 'Small edit.', door: 'two-way', blockedBy: [] }],
+    }));
+    const held = deferred();
+    holds.set('review:widgets#1001', held);
+    const draft = await api.startPlan({ repoId: repo.id, idea: 'Greetings' });
+    await untilTrue(async () => (await api.getPlan(draft.id)).status === 'drafted', 'the Plan is drafted');
+    const { tickets: [ticket] } = await api.approvePlan(draft.id);
+    const { issueNumber } = await api.getTicket(ticket!.id);
+    expect(issueNumber).toBe(1001);
+    await untilTrue(() => reviewStarted('widgets', 1001), 'the Review starts');
+
+    // The approved merge decision fails on a GitHub read, so a retry is armed.
+    let failing = true;
+    const read = github.getIssue.bind(github);
+    vi.spyOn(github, 'getIssue').mockImplementation(async (owner, name, number) => {
+      if (number === issueNumber && failing) throw new Error('GitHub getIssue failed: 502 Bad Gateway');
+      return read(owner, name, number);
+    });
+    held.release();
+    await untilTrue(async () => (await api.getTicket(ticket!.id)).reviews[0]?.verdict === 'approve', 'the Review approves');
+    await settle();
+    failing = false;
+
+    // Cancel Plan starts, but GitHub refuses to close the PR.
+    github.failNext('closePullRequest', 2);
+    await expect(api.cancelPlan(draft.id)).rejects.toThrow();
+    // Polls can't read the repo meanwhile, so only the merge retry runs.
+    github.failNext('readRepo', 1000);
+    github.failNext('detectChanges', 1000);
+
+    for (let minute = 0; minute < 15; minute++) await poll();
+    await poll();
+
+    const { prNumber } = await api.getTicket(ticket!.id);
+    expect(github.pulls('acme', 'widgets').find((pr) => pr.number === prNumber)).toMatchObject({ merged: false });
+    expect((await api.getTicket(ticket!.id)).state).not.toBe('merged');
   });
 
   it("closes a Taken-over Ticket's own PR, found by branch, when its Plan is cancelled", async () => {

@@ -1291,7 +1291,9 @@ export class Engine {
     const canMerge = (current: StoredTicket) =>
       (current.state === 'reviewing' || current.state === 'awaiting-merge') &&
       current.prNumber === prNumber && current.publishedHead === head &&
-      !this.cancelling.has(id) && !this.stopping.signal.aborted && !this.activeWork.get(id)?.controller.signal.aborted;
+      // A recorded cancellation counts even after its attempt ended (a failed PR close
+      // leaves it for the next poll): a merge retry must not land meanwhile.
+      !frozen(current) && !this.cancelling.has(id) && !this.stopping.signal.aborted && !this.activeWork.get(id)?.controller.signal.aborted;
     if (!canMerge(ticket)) return;
     for (;;) {
       // The policy comes before CI, so CI is judged against its required checks. It is
