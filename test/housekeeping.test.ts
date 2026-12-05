@@ -203,12 +203,161 @@ describe('housekeeping', () => {
       expect((await (await restart()).getSettings()).logRetentionDays).toBe(7);
     });
 
+    it('of a Cancelled Ticket go after the retention period; its folders go at once', async () => {
+      const api = start();
+      const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+      const running = Promise.withResolvers<void>();
+      agent.script('run', (req) => {
+        running.resolve();
+        return hang(req);
+      });
+      const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 7, tier, door: 'two-way' });
+      await running.promise;
+      expect(existsSync(runLog(1))).toBe(true);
+
+      github.closeIssue('acme', 'widgets', 7);
+      await clock.advance(60_000); // the next GitHub poll sees the closed issue
+      await vi.waitFor(async () => expect((await api.getTicket(ticket.id)).state).toBe('cancelled'));
+      await vi.waitFor(() => {
+        expect(existsSync(join(repoDir(), 'work', '7'))).toBe(false);
+        expect(existsSync(join(repoDir(), 'scratch', '7'))).toBe(false);
+      });
+
+      await clock.advance(days(29));
+      expect(existsSync(runLog(1))).toBe(true);
+      await clock.advance(days(1));
+      expect(existsSync(runLog(1))).toBe(false);
+      expect((await api.getTicket(ticket.id)).runs).toHaveLength(1);
+    });
+
     it('refuses a retention period that is not a whole number of days, at least 1', async () => {
       const api = start();
 
       await expect(api.updateSettings({ logRetentionDays: 0 })).rejects.toThrow(/400/);
       await expect(api.updateSettings({ logRetentionDays: 1.5 })).rejects.toThrow(/400/);
       expect((await api.getSettings()).logRetentionDays).toBe(30);
+    });
+  });
+
+  describe('Planner logs', () => {
+    const plannerLog = (planId: number) => join(dataDir, 'logs', `planner-${planId}.jsonl`);
+    const ticketDraft = (key: string) =>
+      ({ key, title: key, body: 'Write hello.txt.', tier, tierReason: 'Small', door: 'two-way' as const, blockedBy: [] });
+
+    async function draftPlan(api: ApiClient, keys: string[]) {
+      const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+      agent.script('plan', () => drafted({ spec: { title: 'Greetings', body: 'Say hello.' }, tickets: keys.map(ticketDraft) }));
+      const plan = await api.startPlan({ repoId: repo.id, idea: 'Say hello.' });
+      await vi.waitFor(async () => expect((await api.getPlan(plan.id)).status).toBe('drafted'), { timeout: 10_000 });
+      return plan;
+    }
+
+    async function reached(api: ApiClient, ids: number[], states: TicketState[]) {
+      await vi.waitFor(async () => {
+        for (const id of ids) expect(states).toContain((await api.getTicket(id)).state);
+      }, { timeout: 10_000 });
+    }
+
+    it("hold the Planner's raw output, one line per event", async () => {
+      const api = start();
+      const plan = await draftPlan(api, ['first']);
+
+      const lines = readFileSync(plannerLog(plan.id), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      expect(lines.at(-1)).toMatchObject({ type: 'result' });
+    });
+
+    it('go once every Ticket of the Plan has been Merged for the retention period; the Plan stays', async () => {
+      const api = start();
+      const plan = await draftPlan(api, ['first']);
+      const { tickets } = await api.approvePlan(plan.id);
+      await reached(api, tickets.map((t) => t.id), ['merged']);
+      const before = await api.getPlan(plan.id);
+
+      await clock.advance(days(29));
+      expect(existsSync(plannerLog(plan.id))).toBe(true);
+      await clock.advance(days(1));
+      expect(existsSync(plannerLog(plan.id))).toBe(false);
+      expect(await api.getPlan(plan.id)).toEqual(before);
+    });
+
+    it("go for every expired Plan even when one Plan's log can't be deleted", async () => {
+      const api = start();
+      const first = await draftPlan(api, ['first']);
+      const { tickets: firstTickets } = await api.approvePlan(first.id);
+      await reached(api, firstTickets.map((t) => t.id), ['merged']);
+      agent.script('plan', () => drafted({ spec: { title: 'Farewells', body: 'Say bye.' }, tickets: [ticketDraft('second')] }));
+      const second = await api.startPlan({ repoId: firstTickets[0]!.repoId, idea: 'Say bye.' });
+      await vi.waitFor(async () => expect((await api.getPlan(second.id)).status).toBe('drafted'), { timeout: 10_000 });
+      const { tickets: secondTickets } = await api.approvePlan(second.id);
+      await reached(api, secondTickets.map((t) => t.id), ['merged']);
+      // The first Plan's log can't be deleted (here: a non-empty folder in its place).
+      rmSync(plannerLog(first.id));
+      mkdirSync(plannerLog(first.id));
+      writeFileSync(join(plannerLog(first.id), 'locked'), '');
+
+      await clock.advance(days(30));
+
+      expect(existsSync(plannerLog(second.id))).toBe(false);
+      expect(existsSync(plannerLog(first.id))).toBe(true);
+    });
+
+    it('go after retention once the Plan is cancelled', async () => {
+      const api = start();
+      const plan = await draftPlan(api, ['first']);
+      agent.script('run', (req) => hang(req));
+      const { tickets } = await api.approvePlan(plan.id);
+      await reached(api, tickets.map((t) => t.id), ['running']);
+
+      await api.cancelPlan(plan.id);
+      await reached(api, tickets.map((t) => t.id), ['cancelled']);
+      await clock.advance(days(29));
+      expect(existsSync(plannerLog(plan.id))).toBe(true);
+      await clock.advance(days(1));
+      expect(existsSync(plannerLog(plan.id))).toBe(false);
+      expect((await api.getPlan(plan.id)).status).toBe('cancelled');
+    });
+
+    it('stay while any Ticket of the Plan is unfinished', async () => {
+      const api = start();
+      const plan = await draftPlan(api, ['first', 'second']);
+      agent.script('run', (req) => {
+        commitFile(req.cwd, 'hello.txt', 'hello\n', 'Add hello.txt');
+        return done();
+      });
+      agent.otherwise('run', (req) => hang(req)); // the second Ticket's Run never ends
+      const { tickets } = await api.approvePlan(plan.id);
+      await vi.waitFor(async () => {
+        const states = await Promise.all(tickets.map(async (t) => (await api.getTicket(t.id)).state));
+        expect(states.filter((s) => s === 'merged')).toHaveLength(1);
+        expect(states.filter((s) => s === 'running')).toHaveLength(1);
+      }, { timeout: 10_000 });
+
+      await clock.advance(days(31));
+      expect(existsSync(plannerLog(plan.id))).toBe(true);
+    });
+
+    it('go with a discarded draft', async () => {
+      const api = start();
+      const plan = await draftPlan(api, ['first']);
+      expect(existsSync(plannerLog(plan.id))).toBe(true);
+
+      await api.discardPlan(plan.id);
+
+      await vi.waitFor(() => expect(existsSync(plannerLog(plan.id))).toBe(false));
+    });
+
+    it('are written only inside the data folder', async () => {
+      const external = join(root, 'external-logs');
+      mkdirSync(external);
+      mkdirSync(dataDir, { recursive: true });
+      symlinkSync(external, join(dataDir, 'logs'), 'junction');
+      const api = start();
+
+      const plan = await draftPlan(api, ['first']); // a failed log write never fails the turn
+
+      expect(readdirSync(external)).toEqual([]);
+      expect((await api.getPlan(plan.id)).draft?.tickets).toHaveLength(1);
+      rmSync(join(dataDir, 'logs'));
     });
   });
 

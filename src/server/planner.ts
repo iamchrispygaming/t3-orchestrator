@@ -25,6 +25,7 @@ import { amendmentBase, AmendmentRefused, issueText, livePlan, planDiff, started
 import { doorFromLabels, tierFromLabels } from './labels.ts';
 import { planOutcomeSchema, plannerDraftSchema, type AgentRunner, type PlanOutcome, type RunEvent } from './agent-runner.ts';
 import type { Clock } from './clock.ts';
+import { appendPlannerLog, deletePlannerLog } from './data-folder.ts';
 import type { GitHub, IssueRef } from './github.ts';
 import { doorDefinition } from './pr-skill.ts';
 import type { Store, StoredPlan } from './store.ts';
@@ -363,6 +364,7 @@ export class Planner {
     store.deletePlan(id);
     for (const listener of this.listeners) listener({ type: 'plan-discarded', planId: id });
     if (unfinished) this.deps.amendmentReleased();
+    await this.deleteLog(id);
     await this.workspace(store.getTargetRepo(plan.repoId)!).removePlannerCheckout(id);
   }
 
@@ -510,9 +512,16 @@ export class Planner {
       this.deps.log(`Planner turn on Plan ${id} failed`, error);
       this.fail(id, error instanceof Error ? error.message : String(error));
     } finally {
-      // A discard during setup can race the checkout into existence again; clear it here.
-      if (!store.getPlan(id)) await this.removeCheckout(repoId, id).catch((error) => this.deps.log('Planner checkout cleanup failed', error));
+      // A discard during setup can race the checkout (or a last log line) into existence again; clear it here.
+      if (!store.getPlan(id)) {
+        await this.deleteLog(id);
+        await this.removeCheckout(repoId, id).catch((error) => this.deps.log('Planner checkout cleanup failed', error));
+      }
     }
+  }
+
+  private async deleteLog(id: number): Promise<void> {
+    await deletePlannerLog(this.deps.dataFolder, id).catch((error) => this.deps.log(`Could not delete the Planner log of Plan ${id}`, error));
   }
 
   // The first turn reads a fresh checkout (redone if a stop cut setup short); later turns reuse it.
@@ -578,6 +587,10 @@ export class Planner {
     try {
       try {
         for await (const event of events) {
+          // A log that can't be written costs the log, never the turn.
+          await appendPlannerLog(this.deps.dataFolder, id, event).catch((error) =>
+            this.deps.log(`Could not write the Planner log of Plan ${id}`, error),
+          );
           if (event.type === 'rate-limit') {
             this.deps.recordQuota(event);
             if (event.agent === plan.tier.agent && event.status === 'rejected') rejected = true;
