@@ -33,6 +33,7 @@ import { GhNotLoggedIn, type GhAuth } from './gh-auth.ts';
 import { Housekeeping } from './housekeeping.ts';
 import type { GitHub } from './github.ts';
 import { isJson, localGuard, NotJson, type LocalApiEnv } from './local-guard.ts';
+import { NeedsYouTracker } from './needs-you.ts';
 import { silentNotifier, type Notifier } from './notifier.ts';
 import { PlanBusy, Planner, PlanNotFound } from './planner.ts';
 import { GitHubPoller } from './poller.ts';
@@ -46,6 +47,8 @@ export type ServerDeps = {
   readAgentQuota?: (signal: AbortSignal) => Promise<Extract<RunEvent, { type: 'rate-limit' }> | undefined>;
   clock?: Clock;
   notifier?: Notifier;
+  // When given, `gh` is checked every few minutes and a lost login raised as trouble.
+  ghAuth?: GhAuth;
   log?: (message: string, error?: unknown) => void;
   webRoot?: string; // the built web UI, served at /; none in API-only tests
   port?: number; // the port it listens on; none for in-process requests to http://localhost/
@@ -83,7 +86,7 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     github: deps.github,
     agentRunner: deps.agentRunner,
     clock,
-    notifier: deps.notifier ?? silentNotifier,
+    mergeCheckpoint: (ticketId, title) => needsYou.mergeCheckpoint(ticketId, title),
     dataFolder,
     log,
     stopPlannerWork: (repoId) => planner.stopTurnsOn(repoId),
@@ -106,6 +109,23 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     dataFolder,
     log,
   });
+  // Derived from the states as they stand before start-up changes any of them.
+  const ghAuth = deps.ghAuth;
+  const needsYou = new NeedsYouTracker({
+    clock,
+    notifier: deps.notifier ?? silentNotifier,
+    settings: () => store.notificationSettings(),
+    dashboardUrl: deps.port === undefined ? 'http://localhost/' : `http://127.0.0.1:${deps.port}/`,
+    tickets: engine.tickets(),
+    plans: planner.plans(),
+    ...(ghAuth ? { ghLoggedIn: async () => (await ghAuth.token()) !== null } : {}),
+    log,
+  });
+  engine.subscribe((ticket) => needsYou.ticketChanged(ticket));
+  planner.subscribe((event) => {
+    if (event.type === 'plan') needsYou.planChanged(event.plan);
+    else if (event.type === 'plan-discarded') needsYou.planDiscarded(event.planId);
+  });
   engine.start(initialQuota);
   planner.resume();
   const quotaStop = new AbortController();
@@ -123,7 +143,9 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     };
     schedule();
   }
-  const poller = new GitHubPoller({ store, github: deps.github, engine, clock, log });
+  const poller = new GitHubPoller({
+    store, github: deps.github, engine, clock, log, polled: (ok) => needsYou.githubPolled(ok),
+  });
   poller.start();
   const housekeeping = new Housekeeping({
     store,
@@ -167,6 +189,8 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
     }));
   });
 
+  app.get('/api/needs-you', (c) => c.json(needsYou.state()));
+
   app.get('/api/repos', (c) => c.json(engine.targetRepos()));
 
   app.post('/api/repos', async (c) => {
@@ -177,6 +201,7 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
 
   app.delete('/api/repos/:id', async (c) => {
     await engine.removeTargetRepo(Number(c.req.param('id')));
+    needsYou.resync(engine.tickets(), planner.plans()); // its Tickets and Plans leave without an event
     return c.json({});
   });
 
@@ -323,7 +348,8 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
       const unsubscribeTickets = engine.subscribe((ticket) => send({ type: 'ticket', ticket }));
       const unsubscribeOutput = engine.subscribeOutput((ticketId, text) => send({ type: 'output', ticketId, text }));
       const unsubscribePlans = planner.subscribe(send);
-      send({ type: 'snapshot', tickets: engine.tickets(), plans: planner.plans() });
+      const unsubscribeNeedsYou = needsYou.subscribe((state) => send({ type: 'needs-you', needsYou: state }));
+      send({ type: 'snapshot', tickets: engine.tickets(), plans: planner.plans(), needsYou: needsYou.state() });
       await new Promise<void>((resolve) => {
         const end = () => {
           openStreams.delete(end);
@@ -335,6 +361,7 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
       unsubscribeTickets();
       unsubscribeOutput();
       unsubscribePlans();
+      unsubscribeNeedsYou();
       await queue.catch(() => undefined);
     }),
   );
@@ -357,7 +384,7 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
       cancelQuotaRefresh?.();
       await quotaRefresh;
       await poller.stop();
-      await Promise.all([housekeeping.stop(), engine.stop(), planner.stop()]);
+      await Promise.all([housekeeping.stop(), engine.stop(), planner.stop(), needsYou.stop()]);
       const closedStreams = openStreams.size;
       for (const end of openStreams) end();
       store.close();

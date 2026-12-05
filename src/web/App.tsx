@@ -9,7 +9,7 @@ import { TicketDrawer } from './TicketDrawer.tsx';
 import { TicketsPage } from './TicketsPage.tsx';
 import { ConfigurationPage } from './ConfigurationPage.tsx';
 import { PlannerPage, type PlannerRoute } from './PlannerPage.tsx';
-import { AGENT_NAMES, needsYou } from './tickets.ts';
+import { AGENT_NAMES } from './tickets.ts';
 
 const PAGES = [
   { id: 'home', label: 'Home', icon: 'home', comesWith: '#47' },
@@ -67,7 +67,9 @@ export function App() {
   const live = useLive();
   const disconnected = useDisconnectedAgents();
   const [route, go] = useRoute();
-  const needsYouCount = live.tickets.filter(needsYou).length;
+  const needsYouCount = live.needsYou.count;
+  const firstNeedsYou = live.needsYou.items[0]; // its URL names the server; only the route is kept
+  const needsYouList = live.needsYou.items.map((item) => `${item.title}: ${item.detail}`).join('\n');
   useTabBadge(needsYouCount);
 
   const open = live.tickets.find((t) => t.id === route.ticketId) ?? null;
@@ -92,7 +94,7 @@ export function App() {
             <Icon name={p.icon} />
             {p.label}
             {p.id === 'tickets' && needsYouCount > 0 && (
-              <span className="ml-auto rounded-full bg-red-500 px-1.5 text-[11px] text-white" title="Needs you">
+              <span className="ml-auto rounded-full bg-red-500 px-1.5 text-[11px] text-white" title={needsYouList}>
                 {needsYouCount}
               </span>
             )}
@@ -102,7 +104,11 @@ export function App() {
 
       <header className="flex items-center gap-4 border-b border-line px-8">
         <h1 className="text-lg font-bold">{page.label}</h1>
-        {needsYouCount > 0 && <span className="text-sm text-red-400">{needsYouCount} need you</span>}
+        {needsYouCount > 0 && (
+          <a href={firstNeedsYou ? new URL(firstNeedsYou.url).hash : '#/tickets'} className="text-sm text-red-400" title={needsYouList}>
+            {needsYouCount} need you
+          </a>
+        )}
         <div className="ml-auto flex items-center gap-4">
           <a
             href="#/planner/new"

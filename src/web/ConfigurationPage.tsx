@@ -224,7 +224,7 @@ function GeneralSettings({ saved, change, edit, repos }: {
             </label>
           ))}
         </div>
-        <p className="text-xs text-mute">Preferences apply as each notification type becomes available.</p>
+        <p className="text-xs text-mute">A switched-off type still counts in Needs you; it just sends no OS notification.</p>
       </section>
       <section className={`${panel} grid gap-3`}>
         <h2 className="text-lg font-bold">Target Repos</h2>

@@ -3,6 +3,7 @@
 import { z } from 'zod';
 import {
   approvedPlanSchema,
+  needsYouSchema,
   parallelLimitsSchema,
   planSchema,
   serverEventSchema,
@@ -89,6 +90,9 @@ export function createApiClient(fetchFn: FetchFn) {
       }
       const path = params.size ? `/api/tickets?${params}` : '/api/tickets';
       return z.array(ticketSchema).parse(await call(path, { signal }));
+    },
+    async getNeedsYou() {
+      return needsYouSchema.parse(await call('/api/needs-you'));
     },
     async getSystem() {
       return systemStatusSchema.parse(await call('/api/system'));

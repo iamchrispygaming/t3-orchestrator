@@ -305,6 +305,24 @@ const notificationSettingsSchema = z.strictObject({
 });
 export type NotificationSettings = z.infer<typeof notificationSettingsSchema>;
 
+// What needs the user now, one item per event, each counted until it is handled.
+// `type` is the notification type that switches its OS notification on or off.
+export const needsYouItemSchema = z.object({
+  type: notificationSettingsSchema.keyof(),
+  title: z.string(),
+  detail: z.string(),
+  url: z.string(), // the dashboard at the Ticket or Plan
+  since: z.iso.datetime(),
+});
+export type NeedsYouItem = z.infer<typeof needsYouItemSchema>;
+
+// GET /api/needs-you, and pushed over SSE on every change.
+export const needsYouSchema = z.object({
+  count: z.number().int().nonnegative(),
+  items: z.array(needsYouItemSchema),
+});
+export type NeedsYou = z.infer<typeof needsYouSchema>;
+
 const repoSettingsSchema = z.strictObject({ autoMerge: z.boolean(), advisoryReview: z.boolean() });
 export type RepoSettings = z.infer<typeof repoSettingsSchema>;
 const repoIdKeySchema = z.string().regex(/^[1-9][0-9]*$/);
@@ -338,12 +356,13 @@ export type SystemStatus = z.infer<typeof systemStatusSchema>;
 
 // Server-Sent Events on GET /api/events. The first event is always a snapshot.
 export const serverEventSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('snapshot'), tickets: z.array(ticketSchema), plans: z.array(planSchema) }),
+  z.object({ type: z.literal('snapshot'), tickets: z.array(ticketSchema), plans: z.array(planSchema), needsYou: needsYouSchema }),
   z.object({ type: z.literal('ticket'), ticket: ticketSchema }),
   z.object({ type: z.literal('plan'), plan: planSchema }),
   z.object({ type: z.literal('plan-discarded'), planId: z.number().int() }),
   // One line of a Run's or Review's live Agent output.
   z.object({ type: z.literal('output'), ticketId: z.number().int(), text: z.string() }),
+  z.object({ type: z.literal('needs-you'), needsYou: needsYouSchema }),
 ]);
 export type ServerEvent = z.infer<typeof serverEventSchema>;
 
