@@ -290,6 +290,8 @@ export class Engine {
   private labelObservations = new Map<number, number>();
   // Approved merges waiting on the planned door or on conflicting door observations.
   private pendingMerges = new Map<number, { prNumber: number; head: string; read: number }>();
+  // Tickets the Orchestrator is merging itself right now (auto-merge).
+  private autoMerging = new Set<number>();
   // In-flight merge decisions, so a cancellation can wait for one to finish.
   private decidingMerge = new Map<number, Promise<void>>();
   // `<ticket>:<head>` a merge decision already tried to bring up to date, so a stale
@@ -1536,14 +1538,22 @@ export class Engine {
         if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
         return;
       }
+      // Marked before the call: a poll that sees this merge first still records it as auto.
+      this.autoMerging.add(id);
       try {
-        await github.mergePullRequest(repo.owner, repo.name, prNumber, finalPolicy.method, head);
-      } catch (error) {
-        if (!(error instanceof PullRequestHeadChanged)) throw error;
-        if (canMerge(store.getTicket(id)!)) this.handBack(id, HEAD_MOVED);
-        return;
+        try {
+          await github.mergePullRequest(repo.owner, repo.name, prNumber, finalPolicy.method, head);
+        } catch (error) {
+          // The call failed, so a merge a poll saw meanwhile was the user's, not this one.
+          if (store.getTicket(id)!.state === 'merged') store.recordAutoMerged(id, false);
+          if (!(error instanceof PullRequestHeadChanged)) throw error;
+          if (canMerge(store.getTicket(id)!)) this.handBack(id, HEAD_MOVED);
+          return;
+        }
+        await this.merged(stored);
+      } finally {
+        this.autoMerging.delete(id);
       }
-      await this.merged(stored);
       return;
     }
   }
@@ -2040,7 +2050,7 @@ export class Engine {
     if (terminal(store.getTicket(ticket.id)!.state)) return;
     this.pendingMerges.delete(ticket.id);
     this.labelObservations.delete(ticket.id);
-    store.finishTicket(ticket.id, 'merged', clock.now());
+    store.finishTicket(ticket.id, 'merged', clock.now(), this.autoMerging.has(ticket.id));
     this.emit(ticket.id);
     // Retry can hold the repo lock, and an external merge can arrive during a Run.
     // Let the caller release the lock and any active work settle before deleting files.
