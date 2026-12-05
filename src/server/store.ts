@@ -177,8 +177,10 @@ const migrations: string[] = [
    ALTER TABLE plans ADD COLUMN label_swaps TEXT;`,
   // Refresh (#31): consecutive Refreshes, so a third conflict in a row hands back.
   `ALTER TABLE tickets ADD COLUMN refreshes INTEGER NOT NULL DEFAULT 0;`,
-  // Whether a Merged Ticket was the Orchestrator's auto-merge (1) or the user's (0); NULL from before.
-  `ALTER TABLE tickets ADD COLUMN auto_merged INTEGER;`,
+  // Whether a Merged Ticket was the Orchestrator's auto-merge (1) or the user's (0), and
+  // when a Ticket was last handed back; NULL from before.
+  `ALTER TABLE tickets ADD COLUMN auto_merged INTEGER;
+   ALTER TABLE tickets ADD COLUMN handed_back_at TEXT;`,
 ];
 
 // Run outcomes that are not failures: the next Run's instructions skip past them
@@ -553,6 +555,7 @@ export class Store {
       tier?: ModelTier;
       door?: Door;
       handbackReason?: string | null;
+      handedBackAt?: Date;
       publishedHead?: string;
       pausedFrom?: TicketState | null;
       quotaHold?: QuotaHold | null;
@@ -580,6 +583,9 @@ export class Store {
     if (change.door !== undefined) this.db.prepare('UPDATE tickets SET door = ? WHERE id = ?').run(change.door, id);
     if (change.handbackReason !== undefined) {
       this.db.prepare('UPDATE tickets SET handback_reason = ? WHERE id = ?').run(change.handbackReason, id);
+    }
+    if (change.handedBackAt !== undefined) {
+      this.db.prepare('UPDATE tickets SET handed_back_at = ? WHERE id = ?').run(change.handedBackAt.toISOString(), id);
     }
     if (change.publishedHead !== undefined) {
       this.db.prepare('UPDATE tickets SET published_head = ? WHERE id = ?').run(change.publishedHead, id);
@@ -998,6 +1004,7 @@ export class Store {
       planId: row.plan_id == null ? null : Number(row.plan_id),
       finishedAt: row.finished_at == null ? null : String(row.finished_at),
       autoMerged: row.auto_merged == null ? null : Number(row.auto_merged) === 1,
+      handedBackAt: row.handed_back_at == null ? null : String(row.handed_back_at),
       autoMerge: this.repoSettings(Number(row.repo_id)).autoMerge,
     }));
     const history = (table: 'runs' | 'reviews') => this.db.prepare(
@@ -1032,7 +1039,10 @@ export class Store {
 export type ActivityRecords = {
   // autoMerge: the Target Repo setting now; read only for Tickets merged before autoMerged was recorded.
   // autoMerged: recorded at the merge; null on Tickets merged before it was recorded.
-  tickets: (StoredTicket & { planId: number | null; finishedAt: string | null; autoMerged: boolean | null; autoMerge: boolean })[];
+  // handedBackAt: when it was last handed back; null on Handbacks from before it was recorded.
+  tickets: (StoredTicket & {
+    planId: number | null; finishedAt: string | null; autoMerged: boolean | null; handedBackAt: string | null; autoMerge: boolean;
+  })[];
   runs: { ticketId: number; tier: ModelTier; endedAt: string | null; outcome: RunOutcomeKind | null; reason: string | null }[];
   reviews: { ticketId: number; tier: ModelTier; endedAt: string | null; verdict: ReviewRecord['verdict']; findings: string | null }[];
   plans: (StoredPlan & { repo: string; messages: PlanMessage[] })[];

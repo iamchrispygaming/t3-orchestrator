@@ -347,6 +347,30 @@ describe('Home and Activity', () => {
     expect((await api.getHome({ since: lastLooked })).doneWithoutYou).toMatchObject([{ kind: 'auto-merged', ticketId: ticket.id }]);
   });
 
+  // A Handback with no Run or Review of its own (here a retargeted PR found by the
+  // dashboard Merge; also a third conflicting Refresh) is dated when it happened.
+  it('dates a Handback at the Checkpoint when it happened, not by the last Review', async () => {
+    agent.script('run', succeeds).script('review', () => approve({ door: 'one-way' }));
+    const { api } = start();
+    const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+    const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 7, tier: haiku, door: 'one-way' });
+    await until(api, ticket.id, 'awaiting-merge');
+    clock.lag(minutes(5));
+    const lastLooked = clock.now().toISOString();
+
+    clock.lag(24 * minutes(60)); // the next day
+    github.retargetPullRequest('acme', 'widgets', (await api.getTicket(ticket.id)).prNumber!, 'release');
+    await api.mergeTicket(ticket.id);
+    await until(api, ticket.id, 'handback');
+    const handedBackAt = clock.now().toISOString();
+
+    const home = await api.getHome({ since: lastLooked });
+    expect(home.yourTurn).toMatchObject([{ kind: 'handback', at: handedBackAt, new: true }]);
+    expect(home.headline).not.toBe('Nothing new since you last looked.');
+    const handbacks = (await api.getActivity({ filter: 'handbacks' })).days.flatMap((d) => d.events);
+    expect(handbacks).toMatchObject([{ kind: 'handback', at: handedBackAt }]);
+  });
+
   it('compares last-seen times as instants, however they are written', async () => {
     agent.script('run', succeeds).script('review', () => approve());
     const { api } = start();

@@ -1545,7 +1545,10 @@ export class Engine {
           await github.mergePullRequest(repo.owner, repo.name, prNumber, finalPolicy.method, head);
         } catch (error) {
           // The call failed, so a merge a poll saw meanwhile was the user's, not this one.
-          if (store.getTicket(id)!.state === 'merged') store.recordAutoMerged(id, false);
+          if (store.getTicket(id)!.state === 'merged') {
+            store.recordAutoMerged(id, false);
+            this.emit(id);
+          }
           if (!(error instanceof PullRequestHeadChanged)) throw error;
           if (canMerge(store.getTicket(id)!)) this.handBack(id, HEAD_MOVED);
           return;
@@ -2196,7 +2199,9 @@ export class Engine {
   private handBack(id: number, reason: string): void {
     if (frozen(this.deps.store.getTicket(id)!)) return;
     this.pendingMerges.delete(id);
-    this.deps.store.transaction(() => this.deps.store.updateTicket(id, { state: 'handback', handbackReason: reason, fixUp: null, refreshes: 0 }));
+    this.deps.store.transaction(() => this.deps.store.updateTicket(id, {
+      state: 'handback', handbackReason: reason, handedBackAt: this.deps.clock.now(), fixUp: null, refreshes: 0,
+    }));
     this.emit(id);
   }
 

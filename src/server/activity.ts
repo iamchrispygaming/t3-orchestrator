@@ -167,15 +167,18 @@ function allEvents(records: ActivityRecords): ActivityEvent[] {
   return events.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
 }
 
-// A Ticket handed back now: when (its last Run or Review), and whether that Run's
-// own outcome already shows it in the feed.
-function handbackOf(ticket: Ticket, { runs, reviews }: ActivityRecords) {
+// A Ticket handed back now: when (recorded at the Handback; before that was recorded,
+// its last Run or Review), and whether that Run's own outcome already shows it in the feed.
+function handbackOf(ticket: Ticket & { handedBackAt: string | null }, { runs, reviews }: ActivityRecords) {
   if (ticket.state !== 'handback') return undefined;
   const lastRun = runs.findLast((r) => r.ticketId === ticket.id && r.endedAt);
   const lastReview = reviews.findLast((r) => r.ticketId === ticket.id && r.endedAt);
-  const at = later(lastRun?.endedAt ?? null, lastReview?.endedAt ?? null);
+  const last = later(lastRun?.endedAt ?? null, lastReview?.endedAt ?? null);
+  const at = ticket.handedBackAt ?? last;
   if (!at) return undefined;
-  return { at, coveredByRun: at === lastRun?.endedAt && lastRun.outcome != null && HANDBACK_RUNS.has(lastRun.outcome) };
+  // Covered only when the Handback came with that Run: nothing else on record since it.
+  const coveredByRun = last === lastRun?.endedAt && lastRun.outcome != null && HANDBACK_RUNS.has(lastRun.outcome);
+  return { at, coveredByRun };
 }
 
 function autoMerged(ticket: Ticket, { reviews }: ActivityRecords): boolean {
