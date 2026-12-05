@@ -7,21 +7,25 @@ import type {
   Issue,
   IssueRef,
   MergeMethod,
+  MergePolicy,
+  PullRequestChecks,
+  PullRequestRead,
+  RequiredCheck,
   NewIssue,
   NewPullRequest,
   RepoInfo,
   RepoSnapshot,
 } from '../../src/server/github.ts';
-import { PullRequestHeadChanged } from '../../src/server/github.ts';
+import { IssueNotFound, PullRequestHeadChanged } from '../../src/server/github.ts';
 import { git } from './git.ts';
 
 export type FakePullRequest = NewPullRequest & {
+  headRepo?: { owner: string; name: string } | null; // default: the repo itself
   number: number;
   state: 'open' | 'closed';
   merged: boolean;
   mergeMethod: MergeMethod | null;
   comments: string[];
-  headRepo?: { owner: string; name: string } | null; // default: the repo itself
 };
 
 // A blocking issue: a number in the same repo, or an issue in another repo.
@@ -41,6 +45,7 @@ type FakeRepo = {
 
   pulls: FakePullRequest[];
   checks: ChecksState;
+  mergePolicy: MergePolicy;
   failedJobs: FailedJob[];
   // Bumped on every change to the repo's issues or PRs; the change probe's ETag.
   version: number;
@@ -86,6 +91,12 @@ export class FakeGitHub implements GitHub {
   private createHold: (Hold & { number?: number }) | undefined;
   private loseCreateIssueAfter: number | null = null;
   private readRepoHolds = new Map<string, Hold>();
+  private agedOut = new Set<string>();
+  private prChecks = new Map<string, ChecksState>();
+  private mergePolicyHold: (Hold & { skip: number }) | undefined;
+  private prChecksHold: Hold | undefined;
+  private testMerges = new Map<string, string | null>();
+  private mergeables = new Map<string, boolean | null>();
 
   // Holds issue lookups until release(); `started` resolves when one is waiting.
   holdIssueLookups(): { started: Promise<void>; release: () => void } {
@@ -114,6 +125,7 @@ export class FakeGitHub implements GitHub {
       closedByMerge: new Set(),
       pulls: [],
       checks: 'success',
+      mergePolicy: { method: 'squash', requiresApproval: false, strict: false, requiredChecks: [] },
       failedJobs: [],
       version: 1,
     });
@@ -145,6 +157,19 @@ export class FakeGitHub implements GitHub {
     repo.version++;
   }
 
+  // The user deletes an issue on GitHub: reading it is a 404 from then on.
+  deleteIssue(owner: string, name: string, number: number): void {
+    const repo = this.repo(owner, name);
+    if (!repo.issues.delete(number)) throw new Error(`no issue #${number} on ${owner}/${name}`);
+    repo.version++;
+  }
+
+  // The snapshot reads the 100 most recently updated PRs only: this PR has aged out of it.
+  ageOutOfSnapshot(owner: string, name: string, number: number): void {
+    this.agedOut.add(`${owner}/${name}#${number}`.toLowerCase());
+    this.repo(owner, name).version++;
+  }
+
   // The user edits an issue's labels on GitHub.
   setLabels(owner: string, name: string, number: number, labels: string[]): void {
     const repo = this.repo(owner, name);
@@ -157,6 +182,78 @@ export class FakeGitHub implements GitHub {
   // The user merges a PR on GitHub.
   mergeOnGitHub(owner: string, name: string, number: number): void {
     this.merge(owner, name, this.openPull(owner, name, number), 'squash');
+  }
+
+  // The repo's allowed merge method and whether branch protection asks for a human review.
+  setMergePolicy(owner: string, name: string, policy: Omit<MergePolicy, 'requiredChecks' | 'strict'> & Partial<MergePolicy>): void {
+    this.repo(owner, name).mergePolicy = { requiredChecks: [], strict: false, ...policy };
+  }
+
+  // Someone changes the repo's default branch on GitHub.
+  setDefaultBranch(owner: string, name: string, branch: string): void {
+    this.repo(owner, name).info.defaultBranch = branch;
+  }
+
+  // Whether the PR's head contains its base's current tip (the base moved on: false).
+  setUpToDate(owner: string, name: string, number: number, upToDate: boolean | null): void {
+    this.upToDates.set(this.issueKey(owner, name, number), upToDate);
+  }
+  private upToDates = new Map<string, boolean | null>();
+
+  // The required checks each getPullRequestChecks call was asked to evaluate.
+  readonly requiredChecksAsked: RequiredCheck[][] = [];
+
+  // CI on the PR itself (its rollup or test merge commit), apart from its head's.
+  setPullRequestChecks(owner: string, name: string, number: number, checks: ChecksState): void {
+    this.prChecks.set(this.issueKey(owner, name, number), checks);
+  }
+
+  // GitHub computes a new test merge commit for the PR (null: not computed yet),
+  // as it does when the base branch moves.
+  setTestMergeCommit(owner: string, name: string, number: number, sha: string | null): void {
+    this.testMerges.set(this.issueKey(owner, name, number), sha);
+  }
+
+  // GitHub's mergeability for the PR (null: still computing).
+  setMergeable(owner: string, name: string, number: number, mergeable: boolean | null): void {
+    this.mergeables.set(this.issueKey(owner, name, number), mergeable);
+  }
+
+  private testMerge(owner: string, name: string, number: number): string | null {
+    const key = this.issueKey(owner, name, number);
+    return this.testMerges.has(key) ? this.testMerges.get(key)! : `test-merge-${number}`;
+  }
+
+  private pullHead(owner: string, name: string, branch: string): string {
+    try {
+      return git(this.repo(owner, name).info.cloneUrl, 'rev-parse', `refs/heads/${branch}`);
+    } catch {
+      return ''; // its branch is gone
+    }
+  }
+
+  // Delays the answer to the next getPullRequestChecks until `release()`: the answer
+  // is the CI GitHub held when the call arrived, so it goes stale while held.
+  holdPullRequestChecks() {
+    const arrival = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    this.prChecksHold = { arrived: arrival.resolve, released: release.promise };
+    return { arrived: arrival.promise, release: () => release.resolve() };
+  }
+
+  // Delays the answer to the repo's next getMergePolicy until `release()`.
+  // `skip` lets that many policy reads through first (1: hold the merge step's second read).
+  holdMergePolicy(owner: string, name: string, { skip = 0 } = {}) {
+    const arrival = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    this.mergePolicyHold = { arrived: arrival.resolve, released: release.promise, skip };
+    return { arrived: arrival.promise, release: () => release.resolve() };
+  }
+
+  // Someone changes the PR's base branch on GitHub.
+  retargetPullRequest(owner: string, name: string, number: number, base: string): void {
+    this.pull(owner, name, number).base = base;
+    this.repo(owner, name).version++;
   }
 
   // Until released, CI on every repo stays unfinished: getChecks does not answer.
@@ -284,7 +381,7 @@ export class FakeGitHub implements GitHub {
       await this.issueGate;
     }
     const issue = this.repo(owner, name).issues.get(number);
-    if (!issue) throw new Error(`no issue #${number} on ${owner}/${name}`);
+    if (!issue) throw new IssueNotFound(`no issue #${number} on ${owner}/${name}`);
     const answer = { number: issue.number, title: issue.title, body: issue.body, state: issue.state, labels: [...issue.labels] };
     const hold = this.issueHolds.find((h) => h.key === this.issueKey(owner, name, number));
     if (hold && hold.skip-- === 0) {
@@ -312,9 +409,12 @@ export class FakeGitHub implements GitHub {
     return { owner, name, number };
   }
 
-  async findIssueByMarker({ owner, name }: Omit<IssueRef, 'number'>, marker: string): Promise<IssueRef | null> {
+  async findIssueByMarker({ owner, name }: Omit<IssueRef, 'number'>, marker: string, _createdSince: string): Promise<IssueRef | null> {
     this.record('findIssueByMarker', owner, name);
-    const found = [...this.repo(owner, name).issues.values()].find((issue) => issue.body.includes(marker));
+    // The oldest match: issue numbers grow with creation.
+    const found = [...this.repo(owner, name).issues.values()]
+      .filter((issue) => issue.body.includes(marker))
+      .sort((a, b) => a.number - b.number)[0];
     return found ? { owner, name, number: found.number } : null;
   }
 
@@ -504,7 +604,8 @@ export class FakeGitHub implements GitHub {
   private snapshot(repo: FakeRepo): RepoSnapshot {
     const { owner, name } = repo;
     return {
-      issues: [...repo.issues.values()].map((i) => ({
+      // Open issues only, as the real client's GraphQL query reads them.
+      issues: [...repo.issues.values()].filter((i) => i.state === 'open').map((i) => ({
         number: i.number,
         state: i.state,
         labels: [...i.labels],
@@ -513,7 +614,7 @@ export class FakeGitHub implements GitHub {
         blockedBy: this.blockerRefs(owner, name, i.number),
       })),
       // Newest first, as the GraphQL query asks for.
-      pullRequests: [...repo.pulls].reverse().map((p) => ({
+      pullRequests: [...repo.pulls].reverse().filter((p) => !this.agedOut.has(`${owner}/${name}#${p.number}`.toLowerCase())).map((p) => ({
         number: p.number,
         head: p.head,
         headRepo: p.headRepo === undefined ? { owner, name } : p.headRepo && { ...p.headRepo },
@@ -524,12 +625,51 @@ export class FakeGitHub implements GitHub {
     };
   }
 
-  async getPullRequest(owner: string, name: string, number: number): Promise<{ state: 'open' | 'closed' | 'merged' }> {
+  async getMergePolicy(owner: string, name: string, _base: string): Promise<MergePolicy> {
+    this.record('getMergePolicy', owner, name);
+    const hold = this.mergePolicyHold;
+    if (hold && hold.skip-- === 0) {
+      this.mergePolicyHold = undefined;
+      hold.arrived();
+      await hold.released;
+    }
+    const policy = this.repo(owner, name).mergePolicy;
+    return { ...policy, requiredChecks: policy.requiredChecks.map((check) => ({ ...check })) };
+  }
+
+  async getPullRequestChecks(owner: string, name: string, number: number, required: RequiredCheck[]): Promise<PullRequestChecks> {
+    this.record('getPullRequestChecks', owner, name);
+    this.requiredChecksAsked.push(required.map((check) => ({ ...check })));
+    this.maybeFail('getPullRequestChecks');
+    const answer = {
+      state: this.prChecks.get(this.issueKey(owner, name, number)) ?? this.repo(owner, name).checks,
+      head: this.pullHead(owner, name, this.pull(owner, name, number).head),
+      mergeCommit: this.testMerge(owner, name, number),
+    };
+    const hold = this.prChecksHold;
+    if (hold) {
+      this.prChecksHold = undefined;
+      hold.arrived();
+      await hold.released;
+    }
+    return answer;
+  }
+
+  async getPullRequest(owner: string, name: string, number: number): Promise<PullRequestRead> {
     this.record('getPullRequest', owner, name);
     const pr = this.repo(owner, name).pulls.find((p) => p.number === number);
     if (!pr) throw new Error(`no PR #${number} on ${owner}/${name}`);
-    const answer = { state: pr.merged ? 'merged' as const : pr.state };
-    const hold = this.pullHolds.find((h) => h.key === this.issueKey(owner, name, number));
+    const key = this.issueKey(owner, name, number);
+    const answer = {
+      state: pr.merged ? 'merged' as const : pr.state,
+      base: pr.base,
+      head: this.pullHead(owner, name, pr.head),
+      mergeCommit: this.testMerge(owner, name, number),
+      mergeable: this.mergeables.has(key) ? this.mergeables.get(key)! : true,
+      defaultBranch: this.repo(owner, name).info.defaultBranch,
+      upToDate: this.upToDates.has(key) ? this.upToDates.get(key)! : true,
+    };
+    const hold = this.pullHolds.find((h) => h.key === key);
     if (hold) {
       this.pullHolds.splice(this.pullHolds.indexOf(hold), 1);
       hold.arrived();

@@ -102,12 +102,13 @@ Delete `%TEMP%\t3o-smoke-repo` and the `t3o-smoke-*` scratch folders the script 
 
 One real hand-made Ticket on a throwaway Target Repo, from Ready to a merged PR, with Claude Code as the only connected Agent. Expect a few cents of notional Cost for one Run and one Review.
 
-This needs the real GitHub client (#43) as well as the Claude Code adapter. Until #43 lands, `npm start` uses a GitHub stand-in that refuses every call, so adding the Target Repo fails with "GitHub isn't connected yet" and nothing past that can run.
+`npm start` talks to GitHub with the real client (Octokit, on the token `gh auth token` gives at startup, held in memory only). Run this against a throwaway repo only: the Orchestrator pushes branches, opens, comments on and merges PRs there, and Plan publication creates issues and labels.
 
 ### Before you start
 
-- Everything in [Before you start](#before-you-start) above, plus `gh auth login` done (`gh auth status` shows you logged in).
-- A throwaway GitHub repo you own, e.g. `<you>/t3o-smoke`, with one commit on `main`, auto-merge allowed (Settings, General, "Allow auto-merge") and one CI check that passes, e.g. `.github/workflows/ci.yml` running `true` on `pull_request`. No branch protection asking for a human approval.
+- Everything in [Before you start](#before-you-start) above, plus `gh auth login` done (`gh auth status` shows you logged in, with the `repo` and `workflow` scopes).
+- `git push` to GitHub over HTTPS works without a prompt (Git Credential Manager, or `gh auth setup-git`): the Orchestrator clones and pushes with plain `git` on the repo's HTTPS URL.
+- A throwaway GitHub repo you own, e.g. `<you>/t3o-smoke`, with one commit on `main`, auto-merge allowed (Settings, General, "Allow auto-merge") and one CI check that passes, e.g. `.github/workflows/ci.yml` running `true` on `pull_request`. No branch protection or ruleset with a pull-request review rule of any kind (or any rule beyond status checks, no force-push, no deletion or linear history; signed commits also need a human): with one, or with no CI at all, the Ticket stops at the merge Checkpoint instead of merging itself. So does a PR behind `main` when the status checks must be up to date ("strict"), any PR after the repo's default branch changes, and any repo that requires conversation resolution. A Ticket whose issue is closed is cancelled, never merged.
 - An issue on it to work, e.g. #1 "Add hello.txt" with the body "Add a file `hello.txt` containing `hello`. Acceptance: the file exists with that content." and the labels `model:claude:haiku/medium` and `door:two-way`.
 - Optional: set `T3O_DATA_DIR` to a fresh folder so the smoke test leaves your real data folder alone.
 
@@ -122,6 +123,9 @@ This needs the real GitHub client (#43) as well as the Claude Code adapter. Unti
    ```
 
 3. Watch the Ticket on the Tickets page and open its drawer.
+4. Following GitHub, on a second Ticket: register a second issue the same way (#2, same labels) and, while it is Running, change its label to `door:one-way` on GitHub. Within about 30 s (one poll) the Ticket's door shows one-way, so the merge waits at the Checkpoint. The dashboard has no merge action yet: merge the PR on GitHub, and the next poll marks the Ticket Merged. While nothing changes on the repo, each poll costs one conditional request that GitHub answers 304.
+5. Cancelling from GitHub: register a third issue (#3, labels `model:claude:haiku/medium` and `door:one-way`), wait until its PR is at the merge Checkpoint, then close issue #3 on GitHub. Within about 30 s the Ticket is Cancelled, its PR is closed with a comment saying its Ticket's issue was closed, and its worktree under the data folder's `repos/<you>/t3o-smoke/work/3` is gone.
+6. Optional, Plan publication: on the Planner page, draft a small Plan for the throwaway repo and approve it. Spec and Ticket issues appear on GitHub with `model:*` and `door:*` labels (created on the repo if missing), the Tickets as sub-issues of the Spec, and any blockers as native "blocked by" dependencies. Approving the same Plan again (or restarting `npm start` mid-publish and approving again) creates no second copy of any issue.
 
 ### What to check
 
@@ -130,6 +134,10 @@ This needs the real GitHub client (#43) as well as the Claude Code adapter. Unti
 - [ ] On GitHub the PR was opened as a draft, marked ready, carries a Review comment from `claude:sonnet/medium`, and merged on its own once CI was green. Its body ends `Closes #1`, and issue #1 is closed.
 - [ ] The commit on the PR is authored with your usual name and email.
 - [ ] The Run and Review records show non-zero tokens and a Cost.
+- [ ] The `door:one-way` label added on GitHub reached the second Ticket by polling, its merge waited at the Checkpoint, and merging on GitHub made it Merged (step 4).
+- [ ] Closing issue #3 cancelled its Ticket, closed its PR with one comment, and removed its worktree (step 5).
+- [ ] Optional (step 6): issue, label, sub-issue and dependency counts on GitHub match the Plan, with no duplicates.
+- [ ] Optional, red CI: make the workflow run `false` and register another issue. The Run fails `ci-failed`, and its failure note names the job with the tail of its log.
 - [ ] Optional: register a second issue at `model:codex:gpt-6.2-sol/low`. It runs at `claude:sonnet/medium`, never on Codex.
 - [ ] No OS notification appears for the auto-merge, even 30 s after it, and the Needs-you count stays at 0.
 
@@ -146,7 +154,7 @@ This needs no GitHub client: it uses the gh login check, which runs every 5 minu
 
 ### Clean up
 
-Stop `npm start` with Ctrl+C, delete the throwaway repo on GitHub, and delete the `T3O_DATA_DIR` folder if you set one.
+Stop `npm start` with Ctrl+C, delete the throwaway repo on GitHub (`gh repo delete <you>/t3o-smoke` after `gh auth refresh -s delete_repo`), and delete the `T3O_DATA_DIR` folder if you set one.
 
 ## End to end with one Codex Ticket
 

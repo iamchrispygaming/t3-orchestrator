@@ -39,9 +39,9 @@ import {
 import { amendmentBase, AmendmentRefused, issueText, normalText, planDiff } from './amendment.ts';
 import type { Clock } from './clock.ts';
 import { appendRunLog, deleteRunLogs } from './data-folder.ts';
-import type { FailedJob, GitHub, Issue, IssueRef, NewIssue, PullRequestState, RepoSnapshot } from './github.ts';
+import type { ChecksState, FailedJob, GitHub, Issue, IssueRef, MergePolicy, NewIssue, PullRequestState, RepoSnapshot } from './github.ts';
 import { doorFromLabels, modelLabel, tierFromLabels } from './labels.ts';
-import { PullRequestHeadChanged } from './github.ts';
+import { IssueNotFound, PullRequestHeadChanged } from './github.ts';
 import {
   connectedTier,
   DEFAULT_ESCALATION_SETTINGS,
@@ -68,6 +68,9 @@ export class Refused extends Error {}
 export class NotFound extends Error {}
 
 const CI_POLL_MS = 5_000;
+// How soon the merge step looks again at a PR whose CI was still running.
+const MERGE_RECHECK_MS = 30_000;
+const HEAD_MOVED = 'The pull request changed on GitHub after the Run published its commits.';
 const PR_CLOSED = 'The pull request was closed without merging.';
 const RUN_STOPPED = 'The user stopped the Run.';
 const CI_TIMEOUT = "CI didn't finish.";
@@ -129,6 +132,12 @@ type RunEnd =
 // Any one-way call wins; an unclear call counts as one-way.
 function mostCautious(...calls: Call[]): Door {
   return calls.every((c) => c === 'two-way') ? 'two-way' : 'one-way';
+}
+
+// Two merge-policy reads agree on everything that decides a merge.
+function samePolicy(a: MergePolicy, b: MergePolicy): boolean {
+  const checks = (p: MergePolicy) => p.requiredChecks.map((c) => `${c.appId ?? ''}:${c.context}`).sort().join('\n');
+  return a.method === b.method && a.requiresApproval === b.requiresApproval && a.strict === b.strict && checks(a) === checks(b);
 }
 
 // A hidden line naming one part of one Plan, kept in its issue's body. Plan ids
@@ -279,6 +288,7 @@ export class Engine {
   private cancellingPlans = new Map<number, Promise<void>>();
   private cancelledCleanup = new Map<number, Promise<void>>();
   private reconciliationNeeded = new Set<number>();
+  private mergeRechecks = new Map<number, () => void>(); // cancels, per Ticket
   private deps: EngineDeps;
   private quota: Quota;
 
@@ -535,7 +545,7 @@ export class Engine {
         const saved = published[index];
         if (saved) return saved;
         const marker = planMarker(plan, part);
-        const created = await github.findIssueByMarker({ owner, name }, marker)
+        const created = await github.findIssueByMarker({ owner, name }, marker, plan.createdAt)
           ?? await github.createIssue({ owner, name }, { ...issue, body: `${issue.body}\n\n${marker}` });
         published[index] = created;
         store.savePublishedIssues(id, published);
@@ -660,7 +670,7 @@ export class Engine {
         if (!issue) {
           // A retry finds the issue an earlier attempt created by its hidden marker.
           const marker = planMarker(plan, `ticket=${encodeURIComponent(ticket.key)}`);
-          issue = await github.findIssueByMarker({ owner, name }, marker)
+          issue = await github.findIssueByMarker({ owner, name }, marker, plan.createdAt)
             ?? await write(() => github.createIssue({ owner, name }, {
               title: ticket.title, body: `${ticket.body}\n\n${marker}`, labels: [modelLabel(ticket.tier), `door:${ticket.door}`],
             }));
@@ -1030,7 +1040,18 @@ export class Engine {
     const fromBranch = (pr: RepoSnapshot['pullRequests'][number]) =>
       pr.head === ticket.branch && pr.base === repo.defaultBranch && pr.headRepo !== null &&
       `${pr.headRepo.owner}/${pr.headRepo.name}`.toLowerCase() === `${repo.owner}/${repo.name}`.toLowerCase();
-    if (ticket.state === 'taken-over') return snapshot.pullRequests.find(fromBranch);
+    if (ticket.state === 'taken-over') {
+      // The recorded PR while it is open or merged: an older PR from the same branch
+      // must not replace it (marking the Ticket Merged would delete the user's worktree).
+      // The recorded PR absent from the snapshot (aged out of its most recently updated
+      // PRs) stays the Ticket's: an older merged one must not be taken for it. Once it is
+      // closed, only a newer PR from the branch is the user's next one.
+      if (ticket.prNumber === null) return snapshot.pullRequests.find(fromBranch);
+      const recorded = snapshot.pullRequests.find((pr) => pr.number === ticket.prNumber);
+      if (!recorded) return undefined;
+      if (recorded.state !== 'closed') return recorded;
+      return snapshot.pullRequests.find((pr) => fromBranch(pr) && pr.number > ticket.prNumber!);
+    }
     if (ticket.prNumber !== null) return snapshot.pullRequests.find((pr) => pr.number === ticket.prNumber);
     return snapshot.pullRequests.find((pr) => fromBranch(pr) &&
       pr.closingIssues.some((issue) => issue.number === ticket.issueNumber &&
@@ -1051,7 +1072,12 @@ export class Engine {
     const cleanup = cancelled.map((ticket) => this.cancelTicket(ticket, repo, snapshot, 'plan'));
     const spec = plan.publishedIssues[0]!;
     const closeSpec = async () => {
-      if ((await github.getIssue(spec.owner, spec.name, spec.number)).state === 'open') {
+      // A deleted Spec has nothing left to close.
+      const current = await github.getIssue(spec.owner, spec.name, spec.number).catch((error: unknown) => {
+        if (error instanceof IssueNotFound) return null;
+        throw error;
+      });
+      if (current?.state === 'open') {
         await github.closeIssue(spec.owner, spec.name, spec.number);
       }
     };
@@ -1080,12 +1106,58 @@ export class Engine {
     });
   }
 
+  // A snapshot lists open issues only. A tracked issue missing from it (a live
+  // Ticket's, or a live Plan's Spec) was closed, moved or deleted: read it, so closing
+  // it on GitHub cancels. Only changed polls get here, and only closed issues cost a
+  // read. An issue that can't be read stays undecided and the poll counts as not fully
+  // reconciled, so the poller keeps its old ETag and reads again next time.
+  private missingTrackedIssues(repo: TargetRepo, snapshot: RepoSnapshot): number[] {
+    const { store } = this.deps;
+    const listed = new Set(snapshot.issues.map((issue) => issue.number));
+    const tracked = new Set<number>();
+    for (const ticket of store.listTickets()) {
+      if (ticket.repoId === repo.id && ticket.state !== 'merged' && ticket.state !== 'cancelled') tracked.add(ticket.issueNumber);
+    }
+    for (const plan of store.listPlans()) {
+      const spec = plan.publishedIssues[0];
+      if (plan.repoId === repo.id && plan.approvedPlanId !== undefined && spec && plan.status !== 'cancelled') tracked.add(spec.number);
+    }
+    return [...tracked].filter((number) => !listed.has(number));
+  }
+
+  private async readMissingIssues(repo: TargetRepo, snapshot: RepoSnapshot, missing: number[]): Promise<{ snapshot: RepoSnapshot; complete: boolean }> {
+    const { github } = this.deps;
+    const reads = await Promise.allSettled(missing.map((number) => github.getIssue(repo.owner, repo.name, number)));
+    let complete = true;
+    const found: RepoSnapshot['issues'] = [];
+    reads.forEach((read, index) => {
+      if (read.status === 'fulfilled') {
+        const issue = read.value;
+        found.push({ number: issue.number, state: issue.state, labels: issue.labels, parent: null, subIssues: [], blockedBy: [] });
+      } else if (read.reason instanceof IssueNotFound) {
+        // Deleted on GitHub: as closed, so the poll is decided and its ETag can advance.
+        found.push({ number: missing[index]!, state: 'closed', labels: [], parent: null, subIssues: [], blockedBy: [] });
+      } else {
+        complete = false;
+        this.deps.log(`Could not read issue #${missing[index]} on ${repo.owner}/${repo.name}`, read.reason);
+      }
+    });
+    return { snapshot: { ...snapshot, issues: [...snapshot.issues, ...found] }, complete };
+  }
+
   // Applies one read of a Target Repo from GitHub to its Tickets. Matched by
   // repo and issue number together: Target Repos can share issue numbers.
   async reconcile(repoId: number, snapshot: RepoSnapshot, read: number): Promise<boolean> {
     const { store } = this.deps;
     const repo = store.getTargetRepo(repoId);
     if (!repo || store.isTargetRepoRemoving(repoId)) return true;
+    // Synchronous unless a tracked issue is missing (it closed): reconciling an
+    // ordinary changed poll keeps its timing.
+    const missing = this.missingTrackedIssues(repo, snapshot);
+    const tracked = missing.length === 0 ? { snapshot, complete: true } : await this.readMissingIssues(repo, snapshot, missing);
+    // The reads can outlast a removal that started meanwhile: a removed repo's Plans and PRs stay alone.
+    if (missing.length > 0 && (!store.getTargetRepo(repoId) || store.isTargetRepoRemoving(repoId))) return true;
+    snapshot = tracked.snapshot;
     this.reconciliationNeeded.delete(repo.id);
     const cancellations = [];
     for (const plan of store.listPlans()) {
@@ -1098,7 +1170,7 @@ export class Engine {
         cancellations.push(this.closeCompletedSpec(plan));
       }
     }
-    let fullyReconciled = true;
+    let fullyReconciled = tracked.complete;
     for (const ticket of store.listTickets().filter((t) => t.repoId === repoId)) {
       if (ticket.state === 'cancelled') {
         cancellations.push(this.stopCancelledTicket(ticket, repo));
@@ -1184,9 +1256,17 @@ export class Engine {
     return this.recordLabels(current, labels, read);
   }
 
-  // Auto-merges a Ticket every Agent called Two-way only when a fresh label read and
-  // the stored door both say two-way. Both one-way: the merge Checkpoint. Any
+  // Auto-merges a Ticket every Agent called Two-way (its caller checked their door
+  // calls) only when everything GitHub says allows it. All GitHub reads come first,
+  // in this order: merge policy, PR CI (against its required checks), then the final
+  // identity read (policy again, issue, PR with the repo's default branch). Then
+  // every check runs with no await until the merge call, so nothing recorded
+  // meanwhile (a poll's One-way door) can slip past. A fresh label read and the
+  // stored door must both say two-way. Both one-way: the merge Checkpoint. Any
   // disagreement needs a newer snapshot before taking another fresh reading.
+  // Accepted residual gap: GitHub's merge call pins the head SHA but not the base,
+  // so a retarget, door edit or issue close landing between the final identity read
+  // and the merge call can't be caught. Issue and PR are read last to keep it short.
   private decideMerge(id: number, prNumber: number, head: string): Promise<void> {
     if (this.decidingMerge.has(id)) return Promise.resolve();
     const decision = this.decideMergeNow(id, prNumber, head).finally(() => this.decidingMerge.delete(id));
@@ -1198,34 +1278,56 @@ export class Engine {
     const { store, github } = this.deps;
     const ticket = store.getTicket(id)!;
     const repo = store.getTargetRepo(ticket.repoId)!;
-    // CI may have changed while an approved Ticket waited at the Checkpoint.
     const canMerge = (current: StoredTicket) =>
       (current.state === 'reviewing' || current.state === 'awaiting-merge') &&
       current.prNumber === prNumber && current.publishedHead === head &&
       !this.cancelling.has(id) && !this.stopping.signal.aborted && !this.activeWork.get(id)?.controller.signal.aborted;
     if (!canMerge(ticket)) return;
-    if (ticket.state === 'awaiting-merge') {
-      const checks = await github.getChecks(repo.owner, repo.name, head);
-      if (checks !== 'success') return;
-    }
-    const pr = await github.getPullRequest(repo.owner, repo.name, prNumber);
-    const current = store.getTicket(id)!;
-    if (!canMerge(current)) return;
-    await this.observePullState(current, pr.state);
-    while (canMerge(store.getTicket(id)!)) {
+    for (;;) {
+      // The policy comes before CI, so CI is judged against its required checks. It is
+      // read again in the final identity read: any change in between (signing turned
+      // on, a check newly required, another method) leaves CI pending, never merged on.
+      const policy = await github.getMergePolicy(repo.owner, repo.name, repo.defaultBranch);
+      // CI may have changed while an approved Ticket waited at the Checkpoint.
+      const checks = await github.getPullRequestChecks(repo.owner, repo.name, prNumber, policy.requiredChecks);
+      // The final identity read, last before the checks: the merge policy again, then
+      // the issue (door labels and state, so a close or a door edit during any read
+      // above, the second policy read included, still counts), then the PR (state,
+      // base, head, test merge commit) and the repo's default branch.
+      const finalPolicy = await github.getMergePolicy(repo.owner, repo.name, repo.defaultBranch);
       const read = this.beginLabelRead();
-      const { labels, state: issueState } = await github.getIssue(repo.owner, repo.name, ticket.issueNumber);
-      const stored = store.getTicket(id)!;
-      if (!canMerge(stored)) return;
+      const issue = await github.getIssue(repo.owner, repo.name, ticket.issueNumber);
+      const { labels } = issue;
+      const pr = await github.getPullRequest(repo.owner, repo.name, prNumber);
+
+      // From here to the merge call: no await.
+      const before = store.getTicket(id)!;
+      if (!canMerge(before)) return;
+      if (pr.state !== 'open') {
+        await this.observePullState(before, pr.state);
+        return;
+      }
+      // A retargeted base or moved head is a Handback, whatever the door says.
+      if (pr.base !== repo.defaultBranch) {
+        this.handBack(id, `The pull request now targets ${pr.base}, not ${repo.defaultBranch}; the Orchestrator won't merge it there.`);
+        return;
+      }
+      if (pr.head !== head) {
+        this.handBack(id, HEAD_MOVED);
+        return;
+      }
       // A closed Ticket issue never merges. It goes to the Checkpoint; the next poll
       // tells a cancellation from an issue closed by the PR merging elsewhere.
-      if (issueState === 'closed') {
+      if (issue.state === 'closed') {
         this.pendingMerges.delete(id);
-        if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
+        if (before.state !== 'awaiting-merge') this.awaitMerge(before, 'Awaiting merge');
         return;
       }
       const latest = this.labelObservations.get(id) ?? 0;
-      if (read > latest) this.recordLabels(stored, labels, read);
+      const recorded = read > latest ? this.recordLabels(before, labels, read) : before;
+      // Tightening to one-way counts at once. Loosening to two-way needs the door stored
+      // before this read to agree with it, so it waits for a poll to confirm.
+      const stored = recorded.door === 'one-way' ? recorded : before;
       // With no door label, the planned door stands.
       const fresh = doorFromLabels(labels) ?? stored.door;
       if (stored.door === 'one-way' && (fresh === 'one-way' || latest > read)) {
@@ -1240,22 +1342,61 @@ export class Engine {
         this.pendingMerges.set(id, { prNumber, head, read });
         return;
       }
+      // Branch policy asking for a human is the user's call, even when the token
+      // could bypass it; and only a method the repo and its rules allow.
+      // The Ticket's target must still be the repo's default branch: if the default
+      // moved, the user may want the PR merged either way. And under strict required
+      // checks the head must contain the base's current tip (Refresh, #31, will rebase).
+      const behind = finalPolicy.strict && pr.upToDate !== true;
+      if (finalPolicy.requiresApproval || !finalPolicy.method || pr.defaultBranch !== repo.defaultBranch || behind) {
+        if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
+        return;
+      }
+      // CI counts only if it was read for the PR as it stands now: the same head and
+      // the same, computed, test merge commit, with GitHub calling the PR mergeable,
+      // under the same policy. Otherwise it is still pending: GitHub is computing, the
+      // base moved, or the branch policy changed during the reads.
+      const current = samePolicy(policy, finalPolicy) && checks.head === pr.head && pr.mergeCommit !== null &&
+        checks.mergeCommit === pr.mergeCommit && pr.mergeable === true;
+      const ci = current ? checks.state : 'pending';
+      if (ci !== 'success') {
+        this.ciNotGreen(stored, ci, prNumber, head);
+        return;
+      }
       this.pendingMerges.delete(id);
       if (!store.repoSettings(repo.id).autoMerge) {
         if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
         return;
       }
       try {
-        await github.mergePullRequest(repo.owner, repo.name, prNumber, 'squash', head);
+        await github.mergePullRequest(repo.owner, repo.name, prNumber, finalPolicy.method, head);
       } catch (error) {
         if (!(error instanceof PullRequestHeadChanged)) throw error;
-        if (canMerge(store.getTicket(id)!)) {
-          this.handBack(id, 'The pull request changed on GitHub after the Run published its commits.');
-        }
+        if (canMerge(store.getTicket(id)!)) this.handBack(id, HEAD_MOVED);
         return;
       }
       await this.merged(stored);
       return;
+    }
+  }
+
+  // The PR's CI isn't green at the merge step. At the Checkpoint the Ticket stays put
+  // (a later poll or label edit decides again). After a Review: no CI at all goes to
+  // the Checkpoint, pending is checked again shortly, and red CI escalates as red CI
+  // after a Run does.
+  private ciNotGreen(ticket: StoredTicket, checks: ChecksState, prNumber: number, head: string): void {
+    if (ticket.state !== 'reviewing') return;
+    if (checks === 'none') {
+      this.awaitMerge(ticket, 'Awaiting merge');
+    } else if (checks === 'pending') {
+      this.mergeRechecks.get(ticket.id)?.();
+      const cancel = this.deps.clock.setTimer(MERGE_RECHECK_MS, () => {
+        this.mergeRechecks.delete(ticket.id);
+        this.track(this.decideMerge(ticket.id, prNumber, head));
+      });
+      this.mergeRechecks.set(ticket.id, cancel);
+    } else {
+      this.escalate(ticket.id, 'ci-failed', 'CI failed on the pull request after its Review');
     }
   }
 
@@ -1376,6 +1517,8 @@ export class Engine {
   // Stops in-flight Runs and waits for them to wind down.
   async stop(): Promise<void> {
     this.stopping.abort();
+    for (const cancel of this.mergeRechecks.values()) cancel();
+    this.mergeRechecks.clear();
     this.quota.stop();
     while (this.inFlight.size > 0) await Promise.allSettled([...this.inFlight]);
   }

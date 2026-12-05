@@ -350,6 +350,94 @@ describe('following GitHub by polling', () => {
     expect(github.pulls('acme', 'widgets').find((pr) => pr.number === number)!.comments).toHaveLength(1);
   });
 
+  it("keeps following a Taken-over Ticket's recorded open PR when another PR from its branch merges", async () => {
+    const { first, location } = await takenOverPlanTicket();
+    const recorded = github.openPullRequestOnGitHub('acme', 'widgets', {
+      head: location.branch, base: 'main', title: 'By hand', body: 'Working on it.',
+    });
+    await poll();
+    expect(await api.getTicket(first.id)).toMatchObject({ state: 'taken-over', prNumber: recorded });
+    writeFileSync(join(location.worktree, 'my-notes.txt'), 'uncommitted\n');
+    const other = github.openPullRequestOnGitHub('acme', 'widgets', {
+      head: location.branch, base: 'main', title: 'Another', body: 'Something else.',
+    });
+    github.mergeOnGitHub('acme', 'widgets', other);
+
+    await poll();
+
+    expect(await api.getTicket(first.id)).toMatchObject({ state: 'taken-over', prNumber: recorded });
+    expect(existsSync(join(location.worktree, 'my-notes.txt'))).toBe(true);
+  });
+
+  it("keeps a Taken-over Ticket's recorded PR once it ages out of the snapshot, past a merged PR from its branch", async () => {
+    const { first, location } = await takenOverPlanTicket();
+    const recorded = github.openPullRequestOnGitHub('acme', 'widgets', {
+      head: location.branch, base: 'main', title: 'By hand', body: 'Working on it.',
+    });
+    await poll();
+    expect(await api.getTicket(first.id)).toMatchObject({ state: 'taken-over', prNumber: recorded });
+    writeFileSync(join(location.worktree, 'my-notes.txt'), 'uncommitted\n');
+    const other = github.openPullRequestOnGitHub('acme', 'widgets', {
+      head: location.branch, base: 'main', title: 'Another', body: 'Something else.',
+    });
+    github.mergeOnGitHub('acme', 'widgets', other);
+    github.ageOutOfSnapshot('acme', 'widgets', recorded);
+
+    await poll();
+
+    expect(await api.getTicket(first.id)).toMatchObject({ state: 'taken-over', prNumber: recorded });
+    expect(existsSync(join(location.worktree, 'my-notes.txt'))).toBe(true);
+  });
+
+  it('cancels a Ticket whose issue is deleted on GitHub, and the next unchanged poll is one probe', async () => {
+    const repo = await addRepo('widgets');
+    const ticket = await register(repo, 7, { hold: true });
+    await untilTrue(() => runTiers('widgets', 7).length > 0, 'the first Run');
+
+    github.deleteIssue('acme', 'widgets', 7);
+    await poll();
+    await reached(ticket.id, (t) => t.state === 'cancelled');
+
+    github.calls.length = 0;
+    await poll(); // unchanged
+    expect(github.calls.map((c) => c.method)).toEqual(['detectChanges']);
+  });
+
+  it('cancels a Plan whose Spec is deleted on GitHub, and the next unchanged poll is one probe', async () => {
+    const { spec, tickets } = await approveGreetingsPlan();
+    for (const ticket of tickets) await reached(ticket.id, (t) => t.state === 'awaiting-merge');
+
+    github.deleteIssue('acme', 'widgets', spec!.number);
+    await poll();
+    for (const ticket of tickets) await reached(ticket.id, (t) => t.state === 'cancelled');
+    await poll();
+
+    github.calls.length = 0;
+    await poll(); // unchanged
+    expect(github.calls.map((c) => c.method)).toEqual(['detectChanges']);
+  });
+
+  it("leaves a removed repo's Plan and PRs alone when its Spec read finishes after the removal", async () => {
+    const { spec, tickets } = await approveGreetingsPlan();
+    for (const ticket of tickets) await reached(ticket.id, (t) => t.state === 'awaiting-merge');
+    const prs = await Promise.all(tickets.map(async (t) => (await api.getTicket(t.id)).prNumber!));
+    const specRead = releaseInTeardown(github.holdGetIssue('acme', 'widgets', spec!.number));
+    github.closeIssue('acme', 'widgets', spec!.number);
+    await settle();
+    clock.advance(GITHUB_POLL_INTERVAL_MS);
+    await specRead.arrived; // reconcile waits for the closed Spec's read
+
+    await api.removeTargetRepo(tickets[0]!.repoId);
+    specRead.release();
+    await settle();
+
+    for (const number of prs) {
+      const pr = github.pulls('acme', 'widgets').find((p) => p.number === number)!;
+      expect(pr.state).toBe('open');
+      expect(pr.comments).not.toContainEqual(expect.stringMatching(/plan.*cancelled/i));
+    }
+  });
+
   it("never takes a fork's PR with the same branch name for a Taken-over Ticket's", async () => {
     const { draftId, first, location } = await takenOverPlanTicket();
     const fork = github.openPullRequestOnGitHub('acme', 'widgets', {

@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { GITHUB_POLL_INTERVAL_MS } from '../src/server/poller.ts';
@@ -288,6 +288,30 @@ it('checks the published head when a door label enables auto-merge from Awaiting
   expect((await api.getTicket(ticket.id)).handbackReason)
     .toBe('The pull request changed on GitHub after the Run published its commits.');
   expect(github.pulls('acme', 'widgets')).toMatchObject([{ merged: false }]);
+});
+
+// A fork copies branches: a contributor's PR from the same branch name is not the
+// Ticket's, and merging it must not mark the Ticket Merged (which deletes the
+// worktree the user took over).
+it('ignores a merged fork PR from the Ticket\'s branch name while it is Taken over', async () => {
+  agent.script('run', () => done({ status: 'needs-permission', reason: 'Need a permission' }));
+  const ticket = await register();
+  await until(ticket.id, (t) => t.state === 'handback');
+  const location = await api.takeOverTicket(ticket.id);
+  await until(ticket.id, (t) => t.state === 'taken-over');
+  writeFileSync(join(location.worktree, 'my-work.txt'), 'unsaved');
+
+  const fork = github.openPullRequestOnGitHub('acme', 'widgets', {
+    head: location.branch, base: 'main', title: 'From a fork', body: 'Contributor work', headRepo: { owner: 'contributor', name: 'widgets' },
+  });
+  github.mergeOnGitHub('acme', 'widgets', fork);
+  const reads = github.calls.filter((c) => c.method === 'readRepo').length;
+  void clock.advance(GITHUB_POLL_INTERVAL_MS);
+  while (github.calls.filter((c) => c.method === 'readRepo').length === reads) await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve));
+
+  expect(await api.getTicket(ticket.id)).toMatchObject({ state: 'taken-over', prNumber: null });
+  expect(existsSync(join(location.worktree, 'my-work.txt'))).toBe(true);
 });
 
 it.each([true, false])('follows the PR after taking over (already published: %s)', async (published) => {
