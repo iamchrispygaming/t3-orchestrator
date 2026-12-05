@@ -544,4 +544,55 @@ describe('Plan amendments', () => {
       state: 'closed', merged: false, comments: [expect.stringContaining('removed its Ticket')],
     });
   });
+
+  it('closes the PR a Re-plan reopens when Cancel Plan runs during that approval', async () => {
+    const { plan, approved } = await handBackT1();
+    const t1 = approved.tickets[0]!;
+    const { prNumber } = await api.getTicket(t1.id);
+    await github.closePullRequest('acme', 'widgets', prNumber!);
+    agent.script('plan', () => drafted({
+      ...live,
+      tickets: [ticket('T1', [], { body: 'Do T1 with the fixture in test/data.' }), ...live.tickets.slice(1)],
+    }));
+    const replan = await api.replanTicket(t1.id, { text: 'Use the fixture in test/data.' });
+    await settled(replan.id);
+
+    const reopen = github.holdReopenPullRequest();
+    const approving = api.approvePlan(replan.id).catch((error: unknown) => error);
+    await reopen.arrived;
+    const cancelling = api.cancelPlan(plan.id).catch((error: unknown) => error);
+    for (;;) { // Cancel Plan marks the Plan cancelled and starts cancelling T1 at once
+      const event = await events.next();
+      if (event.type === 'plan' && event.plan.id === plan.id && event.plan.status === 'cancelled') break;
+    }
+    reopen.release(); // the reopen lands after Cancel Plan started
+    await approving;
+    await cancelling;
+
+    await untilTrue(async () => (await api.getTicket(t1.id)).state === 'cancelled', 'T1 is cancelled');
+    await untilTrue(() => github.pulls('acme', 'widgets').find((p) => p.number === prNumber)!.state === 'closed', 'its PR is closed');
+  });
+
+  it('keeps a removed Ticket Merged when its PR merges on GitHub during the approval', async () => {
+    const { approved } = await handBackT1();
+    const t1 = approved.tickets[0]!;
+    const { prNumber } = await api.getTicket(t1.id);
+    agent.script('plan', (req) => drafted({
+      ...currentDraft(req),
+      tickets: [ticket('T5', [], { title: 'Ticket T5' }), ...currentDraft(req).tickets.filter((t) => t.key !== 'T1')
+        .map((t) => ({ ...t, blockedBy: t.blockedBy.filter((k) => k !== 'T1') }))],
+    }));
+    const replan = await api.replanTicket(t1.id, { text: 'Replace T1 with T5.' });
+    await settled(replan.id);
+
+    const read = github.holdGetPullRequest('acme', 'widgets', prNumber!);
+    const approving = api.approvePlan(replan.id);
+    await read.arrived; // the read answers "open"
+    github.mergeOnGitHub('acme', 'widgets', prNumber!);
+    read.release();
+    await approving;
+
+    await untilTrue(async () => (await api.getTicket(t1.id)).state === 'merged', 'T1 stays Merged');
+    expect(github.pulls('acme', 'widgets').find((p) => p.number === prNumber)).toMatchObject({ merged: true, comments: [] });
+  });
 });

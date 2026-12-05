@@ -460,12 +460,18 @@ export class Engine {
       }
       return action(ticket, repo);
     });
+    this.trackHandbackAction(id, work);
+    return work;
+  }
+
+  // Work that can reopen a handed-back Ticket's PR: a cancellation waits for it to
+  // finish before it closes the PR, so a late reopen can't outlive the cancellation.
+  private trackHandbackAction(id: number, work: Promise<unknown>): void {
     const settled = work.then(() => undefined, () => undefined);
     this.handbackActions.set(id, settled);
     void settled.then(() => {
       if (this.handbackActions.get(id) === settled) this.handbackActions.delete(id);
     });
-    return work;
   }
 
   // Retry and Take over act only on a Handback that no cancellation has started on.
@@ -516,7 +522,12 @@ export class Engine {
         throw new Refused(`${repo.owner}/${repo.name} is being removed or was removed`);
       }
       const plan = store.getPlan(id)!;
-      if (plan.amendsPlanId !== undefined) return this.applyAmendment(plan, repo, draft);
+      if (plan.amendsPlanId !== undefined) {
+        const work = this.applyAmendment(plan, repo, draft);
+        // A Re-plan reopens its Ticket's PR: Cancel Plan waits for it like for a Retry.
+        if (plan.replanTicketId !== undefined) this.trackHandbackAction(plan.replanTicketId, work);
+        return work;
+      }
       const published = plan.publishedIssues;
       // A create whose answer was lost, or a crash before its number was saved, left
       // the issue on GitHub unsaved: its hidden marker finds it instead of a second create.
@@ -662,11 +673,24 @@ export class Engine {
         await write(() => github.removeBlocker(liveByKey.get(edge.key)!.issue, liveByKey.get(edge.blockedBy)!.issue));
       }
       for (const edge of diff.addedEdges) await write(() => github.addBlocker(issues.get(edge.key)!, issues.get(edge.blockedBy)!));
+      // A removed Ticket whose PR merged on GitHub meanwhile stays Merged: the merge wins.
+      const mergedRemoved = new Set<number>();
       for (const entry of removed) {
         const prNumber = entry.ticket?.prNumber;
-        if (prNumber != null && (await github.getPullRequest(owner, name, prNumber)).state === 'open') {
-          await write(() => github.commentOnPullRequest(owner, name, prNumber, 'Closing this pull request because a Plan amendment removed its Ticket.'));
-          await write(() => github.closePullRequest(owner, name, prNumber));
+        if (prNumber != null) {
+          let state = (await github.getPullRequest(owner, name, prNumber)).state;
+          if (state === 'open') {
+            try {
+              await write(() => github.commentOnPullRequest(owner, name, prNumber, 'Closing this pull request because a Plan amendment removed its Ticket.'));
+              await write(() => github.closePullRequest(owner, name, prNumber));
+            } catch (error) {
+              // GitHub refuses to close a PR that merged meanwhile: read it again to tell.
+              state = (await github.getPullRequest(owner, name, prNumber)).state;
+              if (state !== 'merged') throw error;
+            }
+            if (state === 'open') state = (await github.getPullRequest(owner, name, prNumber)).state;
+          }
+          if (state === 'merged') mergedRemoved.add(entry.ticket!.id);
         }
         await write(() => github.closeIssue(entry.issue.owner, entry.issue.name, entry.issue.number));
       }
@@ -686,7 +710,8 @@ export class Engine {
       for (const kept of draft.tickets) {
         const entry = liveByKey.get(kept.key);
         const ticket = entry?.ticket && store.getTicket(entry.ticket.id);
-        const requeue = ticket?.state === 'handback' && ticket.id === plan.replanTicketId;
+        // A Ticket being cancelled is left alone: its cancellation closes the PR.
+        const requeue = ticket?.state === 'handback' && !ticket.cancellation && ticket.id === plan.replanTicketId;
         if (requeue && ticket.prNumber !== null && (await github.getPullRequest(owner, name, ticket.prNumber)).state === 'closed') {
           await github.reopenPullRequest(owner, name, ticket.prNumber);
           this.labelObservations.set(ticket.id, this.beginLabelRead());
@@ -724,7 +749,7 @@ export class Engine {
           if (state === 'waiting' || state === 'ready') store.updateTicket(id, { state: store.unmetBlockers(id) === 0 ? 'ready' : 'waiting' });
         }
         for (const entry of removed) {
-          if (entry.ticket) this.endCancelled(store.getTicket(entry.ticket.id)!);
+          if (entry.ticket && !mergedRemoved.has(entry.ticket.id)) this.endCancelled(store.getTicket(entry.ticket.id)!);
         }
         store.savePublishedIssues(plan.id, [live.spec, ...draft.tickets.map((t) => issues.get(t.key)!)]);
         store.markPlanApproved(plan.id, approvedPlanId);
@@ -735,6 +760,7 @@ export class Engine {
       for (const entry of removed) {
         const ticket = entry.ticket && store.getTicket(entry.ticket.id)!;
         if (ticket?.state === 'cancelled') this.track(this.stopCancelledTicket(ticket, repo));
+        if (ticket && mergedRemoved.has(ticket.id)) this.track(this.merged(ticket));
       }
       const approved = store.getApprovedPlan(approvedPlanId)!;
       return { ...approved, spec: live.spec, tickets: ids.map((id) => publicTicket(store.getTicket(id)!)) };
@@ -961,6 +987,7 @@ export class Engine {
   // and cleans up with stopCancelledTicket once the transaction is committed.
   private endCancelled(ticket: StoredTicket): void {
     const { store, clock } = this.deps;
+    if (ticket.state === 'merged') return; // a merge a poll recorded meanwhile wins
     if (!ticket.cancellation) store.updateTicket(ticket.id, { cancellation: { from: ticket.state, reason: 'plan' } });
     store.finishTicket(ticket.id, 'cancelled', clock.now());
   }
