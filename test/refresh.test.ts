@@ -451,6 +451,39 @@ describe('Refresh when the default branch moves', () => {
     expect(runs[1]!.instructions).toContain('Say hello to the world.');
   });
 
+  it('leaves a requested fix under Review alone when the poll listed the Ticket before it', async () => {
+    const ticket = await register('one-way');
+    await until(ticket.id, (t) => t.state === 'awaiting-merge', 'the Checkpoint');
+    github.moveDefaultBranch('acme', 'widgets', 'hello.txt', 'hello from main\n'); // a conflict
+    const reviewing = Promise.withResolvers<void>();
+    const releaseReview = Promise.withResolvers<void>();
+    agent.script('run', (req) => {
+      commitFile(req.cwd, 'world.txt', 'world\n', 'Greet the world');
+      return done({ door: 'one-way' });
+    });
+    agent.script('review', async () => {
+      reviewing.resolve();
+      await releaseReview.promise;
+      return approve({ door: 'one-way' });
+    });
+    const { RepoWorkspace } = await import('../src/server/workspace.ts');
+    const remoteHeadOf = RepoWorkspace.prototype.remoteHead;
+    vi.spyOn(RepoWorkspace.prototype, 'remoteHead').mockImplementationOnce(async function (this: InstanceType<typeof RepoWorkspace>, branch) {
+      // The user asks for changes, and the fix is published and under Review, all
+      // while the poll reads the default branch.
+      await api.requestChanges(ticket.id, { feedback: 'Say hello to the world.' });
+      await reviewing.promise;
+      return remoteHeadOf.call(this, branch);
+    });
+
+    await poll();
+    releaseReview.resolve();
+    await until(ticket.id, (t) => t.state === 'awaiting-merge' && t.reviews.length === 2, 'the requested fix is reviewed');
+
+    expect(agent.calls.filter((c) => c.mode === 'run')).toHaveLength(2); // no Refresh Run
+    expect(fileOnBranch('world.txt')).toBe('world');
+  });
+
   it('merges from the dashboard after a clean rebase that was being pushed, not a Handback', async () => {
     const ticket = await register('one-way');
     await until(ticket.id, (t) => t.state === 'awaiting-merge', 'the Checkpoint');

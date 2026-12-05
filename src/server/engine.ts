@@ -1368,8 +1368,12 @@ export class Engine {
     if (!tickets.length) return;
     const head = await new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name).remoteHead(repo.defaultBranch);
     if (!head) return;
-    for (const { id } of tickets) {
+    for (const { id, publishedHead } of tickets) {
       if (this.defaultHeads.get(id) === head) continue;
+      // Listed before the read: only a Ticket still at the Checkpoint with the same
+      // published head is synced (a Request changes may have moved it on meanwhile).
+      const now = store.getTicket(id);
+      if (now?.state !== 'awaiting-merge' || now.publishedHead !== publishedHead || frozen(now)) continue;
       // Recorded only once the sync settles, so a failed one is tried again next tick.
       this.track(this.syncBranch(id, false).then((outcome) => {
         if (outcome) this.defaultHeads.set(id, head);
