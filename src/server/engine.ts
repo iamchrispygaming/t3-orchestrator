@@ -2207,9 +2207,12 @@ export class Engine {
         return { kind: 'handback', reason: `The Agent needs a permission: ${run.reason}` };
       }
       // A continuation keeps earlier commits, but those cannot satisfy this Run's success check.
-      const runCommits = priorHead === undefined
+      // Request changes counts from the head the user asked at: an attempt that published
+      // the fix before a GitHub error cut it short leaves its retry nothing to add.
+      const since = fixUp?.requested ? fixUp.head : priorHead;
+      const runCommits = since === undefined
         ? commits
-        : await workspace.commitsAhead(ticket.branch, repo.defaultBranch, priorHead);
+        : await workspace.commitsAhead(ticket.branch, repo.defaultBranch, since);
       if (runCommits === 0 || prNumber === null || head === undefined) {
         return fail('no-commits', 'the Run made no commits', { agentReason: run.reason });
       }

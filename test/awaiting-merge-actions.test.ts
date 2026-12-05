@@ -173,6 +173,33 @@ it.each([
   expect(agent.calls).toHaveLength(3);
 });
 
+// The requested fix was pushed, then a GitHub error cut the Run short (#64's backoff
+// retries it). The retry finds the feedback already addressed: still a success.
+it('reviews a requested fix published before a GitHub error, though the retry adds no commits', async () => {
+  const ticket = await awaitingMerge();
+  agent.script('run', ({ cwd }) => {
+    commitFile(cwd, 'hello.txt', 'hello, world\n', 'Greet the world');
+    github.failNext('updatePullRequest');
+    return done();
+  });
+  agent.script('run', () => done()); // nothing left to change
+  agent.script('review', () => approve({ door: 'one-way' }));
+
+  await api.requestChanges(ticket.id, { feedback: 'Say hello to the world.' });
+  await untilTrue(async () => {
+    const now = await api.getTicket(ticket.id);
+    return now.state === 'ready' && now.runs.length === 2;
+  }, 'the Request changes Run is cut short');
+  await untilIdle();
+  await clock.advance(60_000);
+  const after = await until(ticket.id, (t) => t.state === 'awaiting-merge' || t.state === 'handback');
+
+  expect(after).toMatchObject({ state: 'awaiting-merge', tier });
+  expect(agent.calls.map((call) => call.mode)).toEqual(['run', 'review', 'run', 'run', 'review']);
+  const log = git(join(root, 'remote.git'), 'log', '--format=%s', ticket.branch);
+  expect(log.split('\n')[0]).toBe('Greet the world');
+});
+
 it('refuses Request changes without written feedback', async () => {
   const ticket = await awaitingMerge();
   await expect(api.requestChanges(ticket.id, { feedback: '  ' })).rejects.toThrow(/\(400\)/);
