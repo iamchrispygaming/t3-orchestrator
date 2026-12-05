@@ -161,11 +161,12 @@ export class NeedsYouTracker {
   private compose(items: Item[]): Notification {
     const [first] = items;
     if (items.length === 1 && first) return { title: first.title, body: first.detail, url: first.url };
-    const urls = new Set(items.map((item) => item.url));
+    // One click target for the batch: the item that has waited longest, at its Ticket
+    // or Plan. The body names the others; the Needs-you count keeps them all.
     return {
       title: `${items.length} things need you`,
       body: items.map((item) => `${item.title}: ${item.detail}`).join('\n'),
-      url: urls.size === 1 ? first!.url : this.deps.dashboardUrl,
+      url: first!.url,
     };
   }
 

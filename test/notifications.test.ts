@@ -108,7 +108,7 @@ it('sends one notification per batch window, each with its click-through URL', a
     {
       title: '2 things need you',
       body: expect.stringMatching(/Handed back: acme\/widgets #7: Issue 7[\s\S]*The Planner has a question/),
-      url: DASHBOARD,
+      url: `${DASHBOARD}#/tickets/${ticket.id}`, // the item that has waited longest
     },
   ]);
 
