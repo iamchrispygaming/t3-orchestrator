@@ -70,6 +70,10 @@ export class NotFound extends Error {}
 const CI_POLL_MS = 5_000;
 // How soon the merge step looks again at a PR whose CI was still running.
 const MERGE_RECHECK_MS = 30_000;
+// After an Orchestrator or GitHub error, the next try waits 1, 2, 4, 8, then 15 minutes.
+const RETRY_BACKOFF_MS = 60_000;
+const RETRY_BACKOFF_CAP_MS = 15 * 60_000;
+const retryDelay = (attempts: number) => Math.min(RETRY_BACKOFF_MS * 2 ** (attempts - 1), RETRY_BACKOFF_CAP_MS);
 const HEAD_MOVED = 'The pull request changed on GitHub after the Run published its commits.';
 const PR_CLOSED = 'The pull request was closed without merging.';
 const RUN_STOPPED = 'The user stopped the Run.';
@@ -289,6 +293,12 @@ export class Engine {
   private cancelledCleanup = new Map<number, Promise<void>>();
   private reconciliationNeeded = new Set<number>();
   private mergeRechecks = new Map<number, () => void>(); // cancels, per Ticket
+  // Tickets put back Ready by an Orchestrator or GitHub error: schedule() leaves each
+  // alone until its backoff ends, then its timer schedules again. Not persisted: a
+  // restart tries at once.
+  private retryBackoff = new Map<number, { attempts: number; until: number; cancel: () => void }>();
+  // Failed merge decisions in a row, per Ticket, for their retry backoff.
+  private mergeAttempts = new Map<number, number>();
   private deps: EngineDeps;
   private quota: Quota;
 
@@ -1380,6 +1390,27 @@ export class Engine {
     }
   }
 
+  // An approved merge decision that fails on a GitHub error is tried again after a
+  // growing backoff, with the same Review; the Ticket stays where it is meanwhile.
+  private async decideMergeRetrying(id: number, prNumber: number, head: string): Promise<void> {
+    try {
+      await this.decideMerge(id, prNumber, head);
+      this.mergeAttempts.delete(id);
+    } catch (error) {
+      const current = this.deps.store.getTicket(id)!;
+      if (frozen(current) || this.stopping.signal.aborted || current.publishedHead !== head) return;
+      this.deps.log('Merge decision failed; trying again later', error);
+      const attempts = (this.mergeAttempts.get(id) ?? 0) + 1;
+      this.mergeAttempts.set(id, attempts);
+      this.mergeRechecks.get(id)?.();
+      const cancel = this.deps.clock.setTimer(retryDelay(attempts), () => {
+        this.mergeRechecks.delete(id);
+        this.track(this.decideMergeRetrying(id, prNumber, head));
+      });
+      this.mergeRechecks.set(id, cancel);
+    }
+  }
+
   // The PR's CI isn't green at the merge step. At the Checkpoint the Ticket stays put
   // (a later poll or label edit decides again). After a Review: no CI at all goes to
   // the Checkpoint, pending is checked again shortly, and red CI escalates as red CI
@@ -1392,7 +1423,8 @@ export class Engine {
       this.mergeRechecks.get(ticket.id)?.();
       const cancel = this.deps.clock.setTimer(MERGE_RECHECK_MS, () => {
         this.mergeRechecks.delete(ticket.id);
-        this.track(this.decideMerge(ticket.id, prNumber, head));
+        // A GitHub error on the recheck is retried like any failed merge decision.
+        this.track(this.decideMergeRetrying(ticket.id, prNumber, head));
       });
       this.mergeRechecks.set(ticket.id, cancel);
     } else {
@@ -1566,7 +1598,9 @@ export class Engine {
     const { store } = this.deps;
     const limits = store.parallelLimits();
     let held: Map<number, number> | undefined;
+    const now = this.deps.clock.now().getTime();
     for (const ticket of store.readyQueue()) {
+      if ((this.retryBackoff.get(ticket.id)?.until ?? 0) > now) continue;
       held ??= this.amendmentHolds();
       if (held.has(ticket.id)) continue;
       const tier = this.route(ticket);
@@ -1799,13 +1833,15 @@ export class Engine {
       return;
     }
     if (frozen(store.getTicket(id)!)) return;
+    if (end.kind !== 'not-a-failure') this.clearBackoff(id);
     switch (end.kind) {
       case 'stopped':
         return; // startup records the interruption and redoes the Run
       case 'not-a-failure':
-        // Back in the queue at the same Model Tier: the next schedule() picks it up.
-        // Not started again from here, so a lasting GitHub error can't spin.
+        // Back in the queue at the same Model Tier, after a backoff that grows while
+        // the error lasts, so a lasting GitHub error can't spin.
         this.setState(id, 'ready');
+        this.backOff(id);
         return;
       case 'quota-hit':
       case 'requeue':
@@ -1836,6 +1872,19 @@ export class Engine {
         if (signal.aborted) await this.resolveStop(ticket, signal);
       }
     }
+  }
+
+  private backOff(id: number): void {
+    const attempts = (this.retryBackoff.get(id)?.attempts ?? 0) + 1;
+    this.retryBackoff.get(id)?.cancel();
+    const delay = retryDelay(attempts);
+    const cancel = this.deps.clock.setTimer(delay, () => this.schedule());
+    this.retryBackoff.set(id, { attempts, until: this.deps.clock.now().getTime() + delay, cancel });
+  }
+
+  private clearBackoff(id: number): void {
+    this.retryBackoff.get(id)?.cancel();
+    this.retryBackoff.delete(id);
   }
 
   private handBack(id: number, reason: string): void {
@@ -1917,7 +1966,9 @@ export class Engine {
           ticket = await this.refreshLabels(id, signal);
         } catch (error) {
           if (signal.aborted) return { kind: 'stopped' };
-          throw error;
+          // No Run has started: nothing is recorded and no Model Tier is used up.
+          log('Could not read the Ticket labels before its first Run', error);
+          return { kind: 'not-a-failure' };
         }
         const routed = this.route(ticket);
         if (!routed) return { kind: 'requeue' };
@@ -2245,7 +2296,7 @@ export class Engine {
             this.schedule();
           }
         } else if (mostCautious(runDoor, review.door) === 'two-way') {
-          await this.decideMerge(id, prNumber, head);
+          await this.decideMergeRetrying(id, prNumber, head);
         } else {
           this.awaitMerge(ticket, 'Awaiting merge');
         }
