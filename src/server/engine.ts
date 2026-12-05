@@ -80,6 +80,11 @@ const retargeted = (base: string, defaultBranch: string) =>
   `The pull request now targets ${base}, not ${defaultBranch}; the Orchestrator won't merge it there.`;
 const RUN_STOPPED = 'The user stopped the Run.';
 const CI_TIMEOUT = "CI didn't finish.";
+const REFRESHES_CONFLICTED = 'The default branch moved and conflicted with this Ticket again after two Refreshes in a row.';
+// The local branch holds commits the Orchestrator never published.
+const LOCAL_BRANCH_MOVED = 'The local Ticket branch moved after publication; the Orchestrator won\'t rebase it.';
+
+type SyncOutcome = 'up-to-date' | 'rebased' | 'refresh';
 
 // Race a GitHub read with shutdown or a deadline without leaving an abort
 // listener attached after each poll.
@@ -229,6 +234,7 @@ function publicTicket({
   fixUp: _fixUp,
   reviewContext,
   cancellation: _cancellation,
+  refreshes: _refreshes,
   ...ticket
 }: StoredTicket): Ticket {
   return ticket.state === 'reviewing' && reviewContext
@@ -286,6 +292,14 @@ export class Engine {
   private pendingMerges = new Map<number, { prNumber: number; head: string; read: number }>();
   // In-flight merge decisions, so a cancellation can wait for one to finish.
   private decidingMerge = new Map<number, Promise<void>>();
+  // `<ticket>:<head>` a merge decision already tried to bring up to date, so a stale
+  // "behind" from GitHub can't start another rebase of the same head.
+  private syncedAt = new Set<string>();
+  // The default branch's remote head each Ticket at the merge Checkpoint was last
+  // brought up to date with (see followDefaultBranch).
+  private defaultHeads = new Map<number, string>();
+  // Rebases or Refreshes in progress after the default branch moved, per Ticket.
+  private syncing = new Map<number, Promise<SyncOutcome | undefined>>();
   // Tickets being cancelled: no merge decision may merge them meanwhile.
   private cancelling = new Map<number, Promise<void>>();
   // Retry and Take over in flight, per Ticket: a cancellation waits for them, so a
@@ -1326,6 +1340,28 @@ export class Engine {
     return fullyReconciled;
   }
 
+  // Called on every poll tick, changed or not: a push to the default branch touches no
+  // issue or PR, so the change probe can't see it. One `ls-remote` per repo with
+  // Tickets at the merge Checkpoint, compared with the head each was last brought up
+  // to date with; a Ticket behind it gets a rebase, or a Refresh on conflict.
+  async followDefaultBranch(repoId: number): Promise<void> {
+    const { store } = this.deps;
+    const repo = store.getTargetRepo(repoId);
+    if (!repo || store.isTargetRepoRemoving(repoId)) return;
+    const tickets = store.listTickets().filter((t) => t.repoId === repoId && t.state === 'awaiting-merge' &&
+      t.prNumber !== null && t.publishedHead !== null && !t.cancellation && !frozen(t));
+    if (!tickets.length) return;
+    const head = await new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name).remoteHead(repo.defaultBranch);
+    if (!head) return;
+    for (const { id } of tickets) {
+      if (this.defaultHeads.get(id) === head) continue;
+      // Recorded only once the sync settles, so a failed one is tried again next tick.
+      this.track(this.syncBranch(id, false).then((outcome) => {
+        if (outcome) this.defaultHeads.set(id, head);
+      }));
+    }
+  }
+
   private recordLabels(ticket: StoredTicket, labels: string[], read: number): StoredTicket {
     this.labelObservations.set(ticket.id, read);
     return this.applyLabels(ticket, { door: doorFromLabels(labels), tier: tierFromLabels(labels) });
@@ -1450,9 +1486,17 @@ export class Engine {
       // Branch policy asking for a human is the user's call, even when the token
       // could bypass it; and only a method the repo and its rules allow.
       // The Ticket's target must still be the repo's default branch: if the default
-      // moved, the user may want the PR merged either way. And under strict required
-      // checks the head must contain the base's current tip (Refresh, #31, will rebase).
-      const behind = finalPolicy.strict && pr.upToDate !== true;
+      // moved, the user may want the PR merged either way. A PR behind its base, whether
+      // or not the repo's required checks are strict, or one GitHub finds unmergeable,
+      // is first brought up to date (a rebase, or a Refresh on conflict); one still
+      // behind after that waits.
+      if (!finalPolicy.requiresApproval && finalPolicy.method && pr.defaultBranch === repo.defaultBranch &&
+        (pr.upToDate === false || pr.mergeable === false) && !this.syncedAt.has(`${id}:${head}`)) {
+        this.syncedAt.add(`${id}:${head}`);
+        this.track(this.syncThenDecide(stored, prNumber, head));
+        return;
+      }
+      const behind = pr.upToDate === false || (finalPolicy.strict && pr.upToDate !== true);
       if (finalPolicy.requiresApproval || !finalPolicy.method || pr.defaultBranch !== repo.defaultBranch || behind) {
         if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
         return;
@@ -1504,6 +1548,129 @@ export class Engine {
       });
       this.mergeRechecks.set(id, cancel);
     }
+  }
+
+  // An approved merge decision found the PR behind or conflicting: rebase, then decide
+  // again on the new head (the approval stands). Already up to date as far as the
+  // latest fetch can tell: the merge Checkpoint, as before. A rebase or push that
+  // fails (git or the network) is tried again shortly, still under the approval: the
+  // poll follows only Tickets at the Checkpoint, so nothing else would retry it.
+  private async syncThenDecide(ticket: StoredTicket, prNumber: number, head: string): Promise<void> {
+    const { id } = ticket;
+    let outcome: SyncOutcome | undefined;
+    try {
+      outcome = await this.syncBranch(id, true);
+    } catch (error) {
+      if (!this.retryingMerge(id, head)) throw error;
+      this.deps.log('Could not bring the branch up to date before merging; trying again shortly', error);
+      this.retryMergeDecision(id, prNumber, head);
+      return;
+    }
+    const current = this.deps.store.getTicket(id)!;
+    if (outcome === 'up-to-date' && current.state === 'reviewing' && !frozen(current) && !this.cancelling.has(ticket.id)) {
+      this.awaitMerge(current, 'Awaiting merge');
+    }
+  }
+
+  // Whether an approved merge decision that failed still stands: the Ticket is still
+  // under that Review at the same head, and nothing has stopped it.
+  private retryingMerge(id: number, head: string): boolean {
+    const now = this.deps.store.getTicket(id);
+    return !!now && now.state === 'reviewing' && now.publishedHead === head && !frozen(now) &&
+      !this.cancelling.has(id) && !this.stopping.signal.aborted;
+  }
+
+  // Decides the merge again after MERGE_RECHECK_MS, and again after that for as long
+  // as the decision itself fails (GitHub or git unreachable) while it still stands.
+  private retryMergeDecision(id: number, prNumber: number, head: string): void {
+    this.syncedAt.delete(`${id}:${head}`);
+    this.mergeRechecks.get(id)?.();
+    const cancel = this.deps.clock.setTimer(MERGE_RECHECK_MS, () => {
+      this.mergeRechecks.delete(id);
+      this.track(this.decideMerge(id, prNumber, head).catch((error) => {
+        if (!this.retryingMerge(id, head)) throw error;
+        this.deps.log('Could not decide the merge; trying again shortly', error);
+        if (!this.mergeRechecks.has(id)) this.retryMergeDecision(id, prNumber, head);
+      }));
+    });
+    this.mergeRechecks.set(id, cancel);
+  }
+
+  // The default branch moved under the Ticket's open PR. A plain rebase first: when it
+  // is clean, the branch is force-pushed and an existing approval stands (`decide`: an
+  // approved Two-way merge decision goes on with the new head once CI is green). On
+  // conflict, a Refresh: a new Run at the same Model Tier, fresh from the latest
+  // default branch, then a fresh Review. A third conflict in a row hands back.
+  private syncBranch(id: number, decide: boolean): Promise<SyncOutcome | undefined> {
+    const running = this.syncing.get(id);
+    if (running) return running;
+    const work = this.syncBranchNow(id, decide).finally(() => this.syncing.delete(id));
+    this.syncing.set(id, work);
+    return work;
+  }
+
+  private async syncBranchNow(id: number, decide: boolean): Promise<SyncOutcome | undefined> {
+    const { store } = this.deps;
+    const ticket = store.getTicket(id)!;
+    const repo = store.getTargetRepo(ticket.repoId);
+    const { prNumber, publishedHead } = ticket;
+    if (!repo || store.isTargetRepoRemoving(repo.id) || prNumber === null || publishedHead === null) return undefined;
+    const unchanged = () => {
+      const current = store.getTicket(id)!;
+      return !frozen(current) && !this.cancelling.has(id) && !this.stopping.signal.aborted &&
+        current.state === ticket.state && current.publishedHead === publishedHead;
+    };
+    if (!unchanged()) return undefined;
+    const workspace = new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name);
+    const outcome = await workspace.rebaseOnDefault(ticket.issueNumber, ticket.branch, repo.defaultBranch, publishedHead);
+    if (!unchanged()) return undefined;
+    // Already up to date says nothing about conflicts (after a restart every Ticket is
+    // checked once): the Refresh streak ends only with a clean rebase, an Escalation
+    // or a Handback.
+    if (outcome === 'up-to-date') return outcome;
+    if (outcome === 'moved') {
+      this.handBack(id, LOCAL_BRANCH_MOVED);
+      return undefined;
+    }
+    if (outcome === 'conflict') {
+      this.refresh(store.getTicket(id)!);
+      return 'refresh';
+    }
+    let head: string;
+    try {
+      head = await workspace.push(ticket.branch, publishedHead);
+    } catch (error) {
+      if (!(error instanceof BranchMoved)) throw error;
+      if (unchanged()) this.handBack(id, `Not pushing the rebase: ${error.message}. Someone else's commits are on it; the Orchestrator won't overwrite them.`);
+      return undefined;
+    }
+    if (frozen(store.getTicket(id)!)) return undefined;
+    store.updateTicket(id, { publishedHead: head, refreshes: 0 });
+    this.emit(id);
+    const pending = this.pendingMerges.get(id);
+    if (pending) this.pendingMerges.set(id, { ...pending, head });
+    if (decide) {
+      await this.decidingMerge.get(id);
+      await this.decideMerge(id, prNumber, head);
+    }
+    return 'rebased';
+  }
+
+  // A new Run at the same Model Tier from a reset worktree: not an Escalation, as the
+  // Ticket did not fail. Its success gets a fresh Review like any Run's.
+  private refresh(ticket: StoredTicket): void {
+    const { id } = ticket;
+    if (ticket.refreshes >= 2) {
+      this.handBack(id, REFRESHES_CONFLICTED);
+      return;
+    }
+    this.pendingMerges.delete(id);
+    this.mergeRechecks.get(id)?.();
+    this.mergeRechecks.delete(id);
+    this.deps.store.transaction(() =>
+      this.deps.store.updateTicket(id, { state: 'ready', fixUp: null, refreshes: ticket.refreshes + 1 }));
+    this.emit(id);
+    this.schedule();
   }
 
   // The PR's CI isn't green at the merge step. At the Checkpoint the Ticket stays put
@@ -1994,7 +2161,7 @@ export class Engine {
   private handBack(id: number, reason: string): void {
     if (frozen(this.deps.store.getTicket(id)!)) return;
     this.pendingMerges.delete(id);
-    this.deps.store.transaction(() => this.deps.store.updateTicket(id, { state: 'handback', handbackReason: reason, fixUp: null }));
+    this.deps.store.transaction(() => this.deps.store.updateTicket(id, { state: 'handback', handbackReason: reason, fixUp: null, refreshes: 0 }));
     this.emit(id);
   }
 
@@ -2008,7 +2175,8 @@ export class Engine {
       this.handBack(id, handbackReason);
       return;
     }
-    this.deps.store.transaction(() => this.deps.store.updateTicket(id, { state: 'ready', tier: next, fixUp: null }));
+    // A fresh Run at a new tier: Refreshes at the old one no longer count.
+    this.deps.store.transaction(() => this.deps.store.updateTicket(id, { state: 'ready', tier: next, fixUp: null, refreshes: 0 }));
     this.emit(id);
     this.schedule(); // the next tier may be another Agent's: it queues for that Agent's slot
   }

@@ -72,6 +72,8 @@ export class GitHubPoller {
           // Retry when any labels were skipped because a newer issue read overtook the poll.
           if (await engine.reconcile(repo.id, snapshot, read)) this.etags.set(repo.id, probe.etag);
         }
+        // A push to the default branch changes no issue or PR: checked every tick.
+        await engine.followDefaultBranch(repo.id);
       } catch (error) {
         failed = true;
         log(`Polling ${repo.owner}/${repo.name} failed`, error);
