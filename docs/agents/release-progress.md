@@ -48,7 +48,7 @@ Original open issues: **58** (incl. Spec #20 and Map #1, which stay open as reco
 | #31 Refresh when the default branch moves | 55, 56, 67 | Not started (no rebase/Refresh code). |
 | #44 Notifications and Needs-you count | 88–94 | Not started: `silentNotifier` only, no batching, no Needs-you API. |
 | #47 Home and Activity pages | 95, 101 | Not started: nav entries say "comes with #47". |
-| #102 Housekeeping follow-up | 105 | Part 2 (cleanup on cancel) landed with #141; verify Run-log retention covers Cancelled. Part 1 (Planner raw logs + retention) not started. |
+| #102 Housekeeping follow-up | 105 | Part 2 (cleanup on cancel) was implemented in the then-open PR #141; verify Run-log retention covers Cancelled. Part 1 (Planner raw logs + retention) not started. |
 
 ### 3. Nonblocking bugs (fix after section 2 if time allows; ranked)
 
@@ -177,7 +177,7 @@ All other `later` items are nonblocking: #73, #78, #80, #86, #88, #99, #101, #10
 
 - About 150 stale git worktrees from earlier sessions under `~/.t3/worktrees/T3 Orchestrator/`. Left alone; the user may want to prune them.
 - `redJobsSoFar` in `src/server/engine.ts` reads CI by branch name for the failure note only (not a merge decision). Harmless; noted for #85's spirit.
-- #31: a direct push to the default branch with no issue/PR activity doesn't change the poll probe, so its rebase waits for the next change (merged PRs do trigger it).
+- #31: resolved by #150 (the poll now runs `git ls-remote` on the default branch each tick); kept only as a record of the earlier gap.
 - #147 (#44): a notification still in its batch at shutdown is lost, and an outage leaves Needs-you on restart until the next failure. On macOS and Linux the OS notifier has no click action (the URL is in the body on Linux and omitted on macOS); on Windows a click may open a second tab.
 - Review fix-ups (on `main` before #148): a fix-up Run whose commits were pushed before a transient GitHub error cut it short is retried; the retry finds nothing to commit and escalates as `no-commits`. #148 fixed this for Request changes only (counts from `fixUp.head`).
 - Smoke test: `CLAUDE_CODE_MESSAGING_TOKEN` appeared in the Run's environment although `SECRET` in `claude-code.ts` matches `TOKEN`. Probably Claude Code's own per-session variable; not confirmed. The smoke doc expects "none".
