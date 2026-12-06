@@ -125,7 +125,9 @@ export function agentResultSchema(resultSchema: JsonSchema): JsonSchema {
     Object.entries((resultSchema.properties ?? {}) as Json).filter(([key]) => !ADAPTER_FIELDS.includes(key)),
   );
   const required = ((resultSchema.required ?? []) as string[]).filter((key) => !ADAPTER_FIELDS.includes(key));
-  return { ...resultSchema, properties, required };
+  // The CLI's validator can't resolve the draft 2020-12 meta-schema that z.toJSONSchema stamps on.
+  const { $schema: _meta, ...rest } = resultSchema;
+  return { ...rest, properties, required };
 }
 
 export type ProcessExit = { code: number | null; signal: NodeJS.Signals | null };
@@ -299,6 +301,9 @@ const HOME_EDIT_DENY = [
 
 // Shell writes outside the worktree that Bash rules can spot by their shape. A guard rail,
 // not a sandbox: other programs (builds, installs, scripts) can still write anywhere.
+// Known gap (smoke-tested): Claude Code strips `>` and `>>` redirections before matching Bash rules,
+// so the redirect patterns below never fire. Redirects to Edit-denied paths are refused, but deny rules
+// cannot say "everything except the worktree", so `echo x > ../file` still runs. `tee`, `cp`, `mv` and `rm` rules do match.
 const SHELL_WRITE_DENY = [
   'Bash(npm install -g *)',
   'Bash(npm i -g *)',
@@ -362,7 +367,9 @@ const HOUSE_RULES: Record<RunMode, string> = {
   run:
     'You are working one Ticket unattended for the T3 Orchestrator, in a git worktree on the Ticket branch. ' +
     'Commit your work on the current branch. Never push and never use gh: the Orchestrator pushes and opens the PR. ' +
-    'Leave branch management and Git configuration to the Orchestrator. Use git restore when you need to restore files. ' +
+    'Leave branch management and Git configuration to the Orchestrator: git branch, checkout, switch and config are refused, ' +
+    'and one refused command in a chain refuses the whole chain. To see the current branch use git status or git rev-parse --abbrev-ref HEAD. ' +
+    'Use git restore when you need to restore files. ' +
     'Only write inside this worktree; use $TEMP for scratch files. Nobody will answer questions. ' +
     'If you cannot finish without a permission you lack, say so with status "needs-permission".',
   review:
