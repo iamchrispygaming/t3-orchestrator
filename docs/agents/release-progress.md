@@ -177,7 +177,7 @@ All other `later` items are nonblocking: #73, #78, #80, #86, #88, #99, #101, #10
 
 - About 150 stale git worktrees from earlier sessions under `~/.t3/worktrees/T3 Orchestrator/`. Left alone; the user may want to prune them.
 - `redJobsSoFar` in `src/server/engine.ts` reads CI by branch name for the failure note only (not a merge decision). Harmless; noted for #85's spirit.
-- #31: resolved by #150 (each poll tick runs `git ls-remote` on the default branch of every repo that has a Ticket at the merge Checkpoint); kept only as a record of the earlier gap.
+- #31: resolved by #150 (`followDefaultBranch` in `src/server/engine.ts` checks the default branch with `git ls-remote` on each poll tick, for repos with an eligible Ticket at the merge Checkpoint); kept only as a record of the earlier gap.
 - #147 (#44): a notification still in its batch at shutdown is lost, and an outage leaves Needs-you on restart until the next failure. On macOS and Linux the OS notifier has no click action (the URL is in the body on Linux and omitted on macOS); on Windows a click may open a second tab.
 - Review fix-ups (on `main` before #148): a fix-up Run whose commits were pushed before a transient GitHub error cut it short is retried; the retry finds nothing to commit and escalates as `no-commits`. #148 fixed this for Request changes only (counts from `fixUp.head`).
 - Smoke test: `CLAUDE_CODE_MESSAGING_TOKEN` appeared in the Run's environment although `SECRET` in `claude-code.ts` matches `TOKEN`. Probably Claude Code's own per-session variable; not confirmed. The smoke doc expects "none".
