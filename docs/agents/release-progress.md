@@ -169,6 +169,7 @@ All other `later` items are nonblocking: #73, #78, #80, #86, #88, #99, #101, #10
 - 2026-12-05: the user approved a fourth (scoped) Codex cycle for #146; sent (`3f061bb..ad9d533`, sol, medium).
 - 2026-12-05: Codex (sol) fourth cycle approved #146 at `ad9d533`. Merged as `270df9b`; #47 closed. All release PRs merged; no open PRs. Full suite on `main` `270df9b`: typecheck, 501/501, build ✓.
 - 2026-12-05: definition of done checked (see Status). Items 4–6 verified; 1, 3 and 7 are wired and covered by fake-backed tests but not run live against real GitHub, Claude Code and Codex: that is the user's manual smoke test.
+- 2026-12-05: adapter smoke test (`scripts/smoke-claude-code.ts`, haiku/low) run against real Claude Code 2.1.337: Run `done` (commit authored with the user's identity, ~$0.008), Review `approve` (~$0.001); push, `gh`, `git config --global` and the file-tool write outside the worktree refused; both `git ls-remote` probes failed without a prompt or credential; the first real `RATE-LIMIT` event was seen (`near-limit`, utilization 0.9). Known gap confirmed, not new: a shell redirect outside the worktree is not refused (documented in the smoke doc and `claude-code.ts`). The very first attempt failed with a missing `~/.claude/.claude.json` and a `--json-schema` error; neither reproduced in two later runs, and the adapter sends no `$schema`. The end-to-end `npm start` smoke test is still the user's to run.
 
 ## Deferred observations (not filed as issues)
 
@@ -179,3 +180,5 @@ All other `later` items are nonblocking: #73, #78, #80, #86, #88, #99, #101, #10
 - #31: a direct push to the default branch with no issue/PR activity doesn't change the poll probe, so its rebase waits for the next change (merged PRs do trigger it).
 - #147 (#44): a notification still in its batch at shutdown is lost, and an outage leaves Needs-you on restart until the next failure. On macOS and Linux the OS notifier has no click action (the URL is in the body on Linux and omitted on macOS); on Windows a click may open a second tab.
 - Review fix-ups (on `main` before #148): a fix-up Run whose commits were pushed before a transient GitHub error cut it short is retried; the retry finds nothing to commit and escalates as `no-commits`. #148 fixed this for Request changes only (counts from `fixUp.head`).
+- Smoke test: `CLAUDE_CODE_MESSAGING_TOKEN` appeared in the Run's environment although `SECRET` in `claude-code.ts` matches `TOKEN`. Probably Claude Code's own per-session variable; not confirmed. The smoke doc expects "none".
+- Smoke test: a shell redirect to `../` is not refused (known gap; Claude Code strips redirections before matching Bash rules). The user decides whether that is acceptable for v1.
