@@ -345,8 +345,8 @@ export function createServer(deps: ServerDeps, initialQuota?: Extract<RunEvent, 
   });
 
   app.delete('/api/plans/:id', async (c) => {
-    await planner.discard(Number(c.req.param('id')));
-    return c.json({ discarded: true });
+    const { leftOnGitHub } = await planner.discard(Number(c.req.param('id')));
+    return c.json({ discarded: true, leftOnGitHub });
   });
 
   // Since you last looked: `since` comes from the browser, which remembers when the user last looked.

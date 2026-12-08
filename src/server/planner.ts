@@ -283,7 +283,10 @@ export class Planner {
     const refused = [...(plan.diff?.refused ?? []), ...(plan.diff?.conflicts ?? [])];
     if (refused.length > 0) throw new PlanBusy(refused.map((r) => r.reason).join('; '));
 
-    this.deps.store.updatePlan(id, { status: 'publishing' });
+    this.deps.store.transaction(() => {
+      this.deps.store.updatePlan(id, { status: 'publishing' });
+      this.deps.store.setPlanApprovalError(id, null);
+    });
     const approval = this.deps.approveDraft(id, plan.repoId, draft);
     this.approvals.set(id, approval);
     this.emit(id);
@@ -293,13 +296,22 @@ export class Planner {
       if (plan.amendsPlanId !== undefined) this.emit(plan.amendsPlanId);
       return approved;
     } catch (error) {
+      // The failure is kept on the Plan so the dashboard can say why it stopped.
       // Refused before any attempt wrote to GitHub: the amendment is a draft again. Once
       // part of it is on GitHub it stays publishing (its Tickets held) until discarded.
-      const current = this.deps.store.getPlan(id);
-      if (error instanceof AmendmentRefused && current?.status === 'publishing') {
-        if (!current.publicationStarted) {
-          this.deps.store.updatePlan(id, { status: 'drafted' });
-          this.deps.amendmentReleased();
+      // A new Plan is a draft again while none of its issues is saved; once one is, it
+      // stays publishing so a retry resumes it, or it is discarded.
+      const { store } = this.deps;
+      const current = store.getPlan(id);
+      if (current?.status === 'publishing') {
+        store.setPlanApprovalError(id, error instanceof Error ? error.message : String(error));
+        if (current.amendsPlanId !== undefined) {
+          if (error instanceof AmendmentRefused && !current.publicationStarted) {
+            store.updatePlan(id, { status: 'drafted' });
+            this.deps.amendmentReleased();
+          }
+        } else if (current.publishedIssues.length === 0) {
+          store.updatePlan(id, { status: 'drafted' });
         }
         this.emit(id);
       }
@@ -341,17 +353,20 @@ export class Planner {
     return this.plan(id);
   }
 
-  // Drops the draft and its chat. Nothing was ever written to GitHub, so nothing is undone there.
-  async discard(id: number): Promise<void> {
+  // Drops the draft and its chat. Nothing is undone on GitHub: a new Plan whose approval
+  // failed part way leaves the issues it already created there, and they are reported.
+  async discard(id: number): Promise<{ leftOnGitHub: IssueRef[] }> {
     const { store } = this.deps;
     const plan = store.getPlan(id);
     if (!plan) throw new PlanNotFound(`no Plan ${id}`);
+    const partlyPublished = plan.amendsPlanId === undefined && plan.status === 'publishing';
+    if (partlyPublished && (this.approvals.has(id) || this.discarding.has(id))) throw new PlanBusy(`Plan ${id} is being approved or discarded`);
     // An amendment whose approval is unfinished can be discarded (not while it runs):
     // whatever it already applied on GitHub stays. Each Ticket it held first takes its
     // text, Model Tier, door and closure from GitHub, and only then is released.
     const unfinished = plan.amendsPlanId !== undefined && plan.status === 'publishing';
     if (unfinished && (this.approvals.has(id) || this.discarding.has(id))) throw new PlanBusy(`Plan ${id} is being approved or discarded`);
-    if (!unfinished) this.requireEditable(plan);
+    if (!unfinished && !partlyPublished) this.requireEditable(plan);
     if (unfinished) {
       this.discarding.add(id);
       try {
@@ -365,7 +380,10 @@ export class Planner {
     for (const listener of this.listeners) listener({ type: 'plan-discarded', planId: id });
     if (unfinished) this.deps.amendmentReleased();
     await this.deleteLog(id);
-    await this.workspace(store.getTargetRepo(plan.repoId)!).removePlannerCheckout(id);
+    // A removed Target Repo's workspace is already gone.
+    const repo = store.getTargetRepo(plan.repoId);
+    if (repo) await this.workspace(repo).removePlannerCheckout(id);
+    return { leftOnGitHub: partlyPublished ? plan.publishedIssues : [] };
   }
 
   // After a restart: redo every turn the last server stop cut short.

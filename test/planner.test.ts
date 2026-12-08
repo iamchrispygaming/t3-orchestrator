@@ -787,6 +787,95 @@ describe('the Planner interview', () => {
     ]);
   });
 
+  describe('a failed approval (#96)', () => {
+    async function draftedPlan(api: ReturnType<typeof start>) {
+      const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+      const events = await api.events();
+      const plan = await api.startPlan({ repoId: repo.id, idea: 'Greet people.' });
+      await settled(events, plan.id);
+      return { repo, plan, events };
+    }
+
+    it('puts the Plan back to drafted when nothing was published, so editing, replying and discarding work again', async () => {
+      agent.script('plan', () => drafted(draft));
+      const api = start();
+      const { plan, events } = await draftedPlan(api);
+
+      github.failNext('createIssue');
+      await expect(api.approvePlan(plan.id)).rejects.toThrow(/500/);
+      expect(github.issueCount('acme', 'widgets')).toBe(0);
+      const failed = await api.getPlan(plan.id);
+      expect(failed).toMatchObject({ status: 'drafted', approvalError: expect.stringMatching(/createIssue/) });
+      // The failure reached the dashboard over SSE too.
+      for (;;) {
+        const event = await events.next();
+        if (event.type === 'plan' && event.plan.id === plan.id && event.plan.approvalError) {
+          expect(event.plan.status).toBe('drafted');
+          break;
+        }
+      }
+      await events.close();
+
+      const edited = await api.editPlanDraft(plan.id, { spec: { title: 'Greetings, edited' } });
+      expect(edited.draft?.spec.title).toBe('Greetings, edited');
+      agent.script('plan', () => drafted(draft));
+      expect((await api.replyToPlan(plan.id, { text: 'Also wave.' })).status).toBe('thinking');
+      await untilTrue(async () => (await api.getPlan(plan.id)).status === 'drafted');
+      await api.discardPlan(plan.id);
+      await expect(api.getPlan(plan.id)).rejects.toThrow(/404/);
+    });
+
+    it('keeps a partly published Plan publishing with the failure note, and discarding it reports the issues left on GitHub', async () => {
+      agent.script('plan', () => drafted(draft));
+      const api = start();
+      const { plan, events } = await draftedPlan(api);
+      await events.close();
+
+      github.failNextSubIssue();
+      await expect(api.approvePlan(plan.id)).rejects.toThrow(/temporarily unavailable/);
+      expect(await api.getPlan(plan.id)).toMatchObject({ status: 'publishing', approvalError: expect.stringMatching(/temporarily unavailable/) });
+      await expect(api.editPlanDraft(plan.id, { spec: { title: 'x' } })).rejects.toThrow(/409/);
+
+      // Choice: discarding succeeds; the issues already created stay on GitHub and are named.
+      const result = await api.discardPlan(plan.id);
+      expect(result.leftOnGitHub.map((i) => i.number)).toEqual([1000, 1001]);
+      expect(github.issueCount('acme', 'widgets')).toBe(2);
+      await expect(api.getPlan(plan.id)).rejects.toThrow(/404/);
+    });
+
+    it('clears the failure note once a retried approval succeeds', async () => {
+      agent.script('plan', () => drafted(draft));
+      const api = start();
+      const { plan, events } = await draftedPlan(api);
+      await events.close();
+      github.failNextSubIssue();
+      await expect(api.approvePlan(plan.id)).rejects.toThrow();
+      await api.approvePlan(plan.id);
+      const approved = await api.getPlan(plan.id);
+      expect(approved.status).toBe('approved');
+      expect(approved.approvalError).toBeUndefined();
+    });
+
+    it('never leaves a Plan publishing when its Target Repo is removed during approval', async () => {
+      agent.script('plan', () => drafted(draft));
+      const api = start();
+      const { repo, plan, events } = await draftedPlan(api);
+      await events.close();
+
+      const removal = api.removeTargetRepo(repo.id);
+      const approval = api.approvePlan(plan.id).catch((error: unknown) => error);
+      await removal;
+      await approval;
+      const after = await api.getPlan(plan.id);
+      expect(after.status).not.toBe('publishing');
+      if (after.status === 'drafted') {
+        expect(github.issueCount('acme', 'widgets')).toBe(0);
+        await api.discardPlan(plan.id);
+        await expect(api.getPlan(plan.id)).rejects.toThrow(/404/);
+      }
+    });
+  });
+
   it('marks a turn failed when the Planner crashes, and a reply retries it', async () => {
     agent
       .script('plan', () => {

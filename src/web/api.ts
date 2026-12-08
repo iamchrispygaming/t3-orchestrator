@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   activityFeedSchema,
   approvedPlanSchema,
+  discardPlanResponseSchema,
   needsYouSchema,
   homeSchema,
   parallelLimitsSchema,
@@ -136,8 +137,9 @@ export function createApiClient(fetchFn: FetchFn) {
     async cancelPlan(id: number) {
       return planSchema.parse(await post(`/api/plans/${id}/cancel`, {}));
     },
+    // The issues a partly published Plan leaves on GitHub.
     async discardPlan(id: number) {
-      await call(`/api/plans/${id}`, { method: 'DELETE' });
+      return discardPlanResponseSchema.parse(await call(`/api/plans/${id}`, { method: 'DELETE' }));
     },
     async getHome(query: HomeQuery = {}, signal?: AbortSignal) {
       return homeSchema.parse(await call(withQuery('/api/home', query), { signal }));
