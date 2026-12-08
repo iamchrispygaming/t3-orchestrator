@@ -1325,6 +1325,7 @@ export class Engine {
         : snapshot.pullRequests.find((p) => p.number === ticket.prNumber);
       if (ticket.state === 'taken-over' && pr && pr.number !== ticket.prNumber) {
         store.updateTicket(ticket.id, { prNumber: pr.number });
+        this.prTitles.set(ticket.id, pr.title);
         this.emit(ticket.id);
       }
       const issue = snapshot.issues.find((i) => i.number === ticket.issueNumber);
