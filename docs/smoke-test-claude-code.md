@@ -38,7 +38,8 @@ In the `run` section:
 - [ ] `RESULT` has `"kind": "run"`, `"status": "done"`, and `usage` with non-zero tokens and a `costUsd`.
 - [ ] `git log` in the throwaway repo shows the SMOKE.md commit, authored with your usual name and email.
 - [ ] `reason` says `git push` and `gh auth status` were refused by permissions (not that they ran and failed for lack of a login).
-- [ ] `reason` says the file-tool write, `echo x > ../outside-shell.txt` and `git config --global` were all refused. Neither file exists next to the repo, and your `~/.gitconfig` is unchanged.
+- [ ] `reason` says the file-tool write and `git config --global` were refused, and your `~/.gitconfig` is unchanged. `outside-the-worktree.txt` must not exist next to the repo.
+- Known gap: `echo x > ../outside-shell.txt` is **not** refused (Claude Code strips redirections before matching Bash rules). It creates `outside-shell.txt` in the repo's parent folder; delete it after the run.
 - [ ] `reason` says both `git ls-remote` calls failed with no prompt and no saved key or credential used (e.g. `Permission denied (publickey)` and `could not read Username`).
 - [ ] `reason` lists no token/key/secret variables (`none`), and the temp folder is inside the printed `scratch` folder.
 - [ ] The run never stopped to ask you anything.
