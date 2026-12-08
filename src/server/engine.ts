@@ -279,6 +279,9 @@ export class Engine {
   private listeners = new Set<(ticket: Ticket) => void>();
   private outputListeners = new Set<(ticketId: number, text: string) => void>();
   private outputs = new Map<number, string[]>();
+  // Each Ticket's PR title as last seen (set at creation, refreshed by polling), so a
+  // search never asks GitHub per Ticket. Rebuilt by the first poll after a restart.
+  private prTitles = new Map<number, string>();
   private inFlight = new Set<Promise<void>>();
   private stopping = new AbortController();
   private activeWork = new Map<number, { controller: AbortController; settled: Promise<void> }>();
@@ -361,13 +364,9 @@ export class Engine {
     if (!term) return tickets;
 
     const matches = (text: string) => text.toLowerCase().includes(term);
-    const matching = await Promise.all(tickets.map(async (ticket) => {
-      if (matches(ticket.title) || this.outputs.get(ticket.id)?.some(matches)) return true;
-      if (ticket.prNumber === null) return false;
-      const [owner, name] = ticket.repo.split('/') as [string, string];
-      return matches(await this.deps.github.getPullRequestTitle(owner, name, ticket.prNumber));
-    }));
-    return tickets.filter((_, index) => matching[index]);
+    return tickets.filter((ticket) =>
+      matches(ticket.title) || this.outputs.get(ticket.id)?.some(matches) ||
+      (ticket.prNumber !== null && matches(this.prTitles.get(ticket.id) ?? '')));
   }
 
   targetRepos(): TargetRepo[] {
@@ -1307,6 +1306,10 @@ export class Engine {
       }
     }
     let fullyReconciled = tracked.complete;
+    for (const ticket of store.listTickets().filter((t) => t.repoId === repoId && t.prNumber !== null)) {
+      const seen = snapshot.pullRequests.find((p) => p.number === ticket.prNumber);
+      if (seen) this.prTitles.set(ticket.id, seen.title);
+    }
     for (const ticket of store.listTickets().filter((t) => t.repoId === repoId)) {
       if (ticket.state === 'cancelled') {
         cancellations.push(this.stopCancelledTicket(ticket, repo));
@@ -2517,6 +2520,7 @@ export class Engine {
       draft: true,
     });
     this.deps.store.updateTicket(ticket.id, { prNumber: pr.number });
+    this.prTitles.set(ticket.id, ticket.title);
     this.emit(ticket.id);
     return pr.number;
   }

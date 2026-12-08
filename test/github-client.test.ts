@@ -68,6 +68,7 @@ describe('reading a repo with one GraphQL query', () => {
         nodes: [
           {
             number: 12,
+            title: 'Add hello',
             headRefName: 'ticket/7-add-hello',
             headRepository: repo('me', 'app'),
             baseRefName: 'main',
@@ -75,8 +76,8 @@ describe('reading a repo with one GraphQL query', () => {
             closingIssuesReferences: { nodes: [{ number: 7, repository: repo('me', 'app') }] },
           },
           // A fork's PR from a branch of the same name, and one whose fork is gone.
-          { number: 13, headRefName: 'ticket/7-add-hello', headRepository: repo('contributor', 'app'), baseRefName: 'main', state: 'MERGED', closingIssuesReferences: { nodes: [] } },
-          { number: 14, headRefName: 'ticket/7-add-hello', headRepository: null, baseRefName: 'main', state: 'CLOSED', closingIssuesReferences: { nodes: [] } },
+          { number: 13, title: 'Fork', headRefName: 'ticket/7-add-hello', headRepository: repo('contributor', 'app'), baseRefName: 'main', state: 'MERGED', closingIssuesReferences: { nodes: [] } },
+          { number: 14, title: 'Gone fork', headRefName: 'ticket/7-add-hello', headRepository: null, baseRefName: 'main', state: 'CLOSED', closingIssuesReferences: { nodes: [] } },
         ],
       },
     });
@@ -93,9 +94,9 @@ describe('reading a repo with one GraphQL query', () => {
         { number: 1, state: 'closed', labels: [], parent: null, subIssues: [{ owner: 'me', name: 'app', number: 7 }], blockedBy: [] },
       ],
       pullRequests: [
-        { number: 12, head: 'ticket/7-add-hello', headRepo: { owner: 'me', name: 'app' }, base: 'main', state: 'merged', closingIssues: [{ owner: 'me', name: 'app', number: 7 }] },
-        { number: 13, head: 'ticket/7-add-hello', headRepo: { owner: 'contributor', name: 'app' }, base: 'main', state: 'merged', closingIssues: [] },
-        { number: 14, head: 'ticket/7-add-hello', headRepo: null, base: 'main', state: 'closed', closingIssues: [] },
+        { number: 12, title: 'Add hello', head: 'ticket/7-add-hello', headRepo: { owner: 'me', name: 'app' }, base: 'main', state: 'merged', closingIssues: [{ owner: 'me', name: 'app', number: 7 }] },
+        { number: 13, title: 'Fork', head: 'ticket/7-add-hello', headRepo: { owner: 'contributor', name: 'app' }, base: 'main', state: 'merged', closingIssues: [] },
+        { number: 14, title: 'Gone fork', head: 'ticket/7-add-hello', headRepo: null, base: 'main', state: 'closed', closingIssues: [] },
       ],
     });
   });

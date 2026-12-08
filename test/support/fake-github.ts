@@ -407,6 +407,7 @@ export class FakeGitHub implements GitHub {
 
   renamePullRequest(owner: string, name: string, number: number, title: string): void {
     this.pull(owner, name, number).title = title;
+    this.repo(owner, name).version++; // a PR is an issue to GitHub's issue list, so the probe sees it
   }
 
   branches(owner: string, name: string): string[] {
@@ -560,6 +561,7 @@ export class FakeGitHub implements GitHub {
   }
 
   async getPullRequestTitle(owner: string, name: string, number: number): Promise<string> {
+    this.record('getPullRequestTitle', owner, name);
     this.maybeFail('getPullRequestTitle');
     return this.pull(owner, name, number).title;
   }
@@ -672,6 +674,7 @@ export class FakeGitHub implements GitHub {
       // Newest first, as the GraphQL query asks for.
       pullRequests: [...repo.pulls].reverse().filter((p) => !this.agedOut.has(`${owner}/${name}#${p.number}`.toLowerCase())).map((p) => ({
         number: p.number,
+        title: p.title,
         head: p.head,
         headRepo: p.headRepo === undefined ? { owner, name } : p.headRepo && { ...p.headRepo },
         base: p.base,

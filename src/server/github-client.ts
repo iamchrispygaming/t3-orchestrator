@@ -59,6 +59,7 @@ type GqlIssue = {
 type GqlPullRequest = {
   id?: string;
   number: number;
+  title: string;
   headRefName: string;
   headRepository?: GqlRepo | null;
   baseRefName: string;
@@ -102,6 +103,7 @@ query ReadRepo($owner: String!, $name: String!, $issuesAfter: String, $withPullR
       nodes {
         id
         number
+        title
         headRefName
         headRepository { name owner { login } }
         baseRefName
@@ -126,6 +128,7 @@ export function snapshotFromGraphQL(page: GqlRepoPage): RepoSnapshot {
     })),
     pullRequests: (page.pullRequests?.nodes ?? []).map((pr) => ({
       number: pr.number,
+      title: pr.title,
       head: pr.headRefName,
       headRepo: pr.headRepository ? { owner: pr.headRepository.owner.login, name: pr.headRepository.name } : null,
       base: pr.baseRefName,
