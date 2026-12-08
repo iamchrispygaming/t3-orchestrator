@@ -594,3 +594,70 @@ it('gives a persisted Ready Ticket with no prepared worktree a fresh one after r
   // The leftover folder is set aside beside it, never deleted: it may hold the user's work.
   expect(readFileSync(join(`${worktree}.orphaned-1`, 'leftover.txt'), 'utf8')).toBe('half-made checkout\n');
 });
+
+// An approved Two-way merge waiting on the door is saved, so polling resumes it after a restart.
+async function untilState(id: number, state: string) {
+  await untilTrue(async () => (await api.getTicket(id)).state === state, `Ticket ${id} was ${state}`);
+}
+
+it('merges a Ticket held at the Checkpoint only by its planned One-way label once a poll after restart records Two-way', async () => {
+  github.addIssue('acme', 'widgets', { number: 1, title: 'Ticket 1', body: 'Add finished.txt.', labels: ['door:one-way'] });
+  agent.script('run', (req) => {
+    commitFile(req.cwd, 'finished.txt', 'done\n', 'Finish the Ticket');
+    return done();
+  });
+  const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+  const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 1, tier, door: 'one-way' });
+  await untilState(ticket.id, 'awaiting-merge');
+  await stop();
+
+  github.setLabels('acme', 'widgets', 1, ['door:two-way']);
+  await start(); // its first poll records door:two-way
+  expect(await settledState(ticket.id)).toBe('merged');
+  expect(github.pulls('acme', 'widgets')[0]).toMatchObject({ merged: true });
+});
+
+it.each([
+  ['the Agent', { run: 'one-way', review: 'two-way' }],
+  ['the reviewer', { run: 'two-way', review: 'one-way' }],
+] as const)('keeps a Ticket at the Checkpoint after restart when %s called One-way, though its label turns Two-way', async (_who, calls) => {
+  github.addIssue('acme', 'widgets', { number: 1, title: 'Ticket 1', body: 'Add finished.txt.', labels: ['door:one-way'] });
+  agent.script('run', (req) => {
+    commitFile(req.cwd, 'finished.txt', 'done\n', 'Finish the Ticket');
+    return done({ door: calls.run });
+  });
+  agent.script('review', () => approve({ door: calls.review }));
+  const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+  const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 1, tier, door: 'one-way' });
+  await untilState(ticket.id, 'awaiting-merge');
+  await stop();
+
+  github.setLabels('acme', 'widgets', 1, ['door:two-way']);
+  await start(); // its first poll records door:two-way
+  await untilTrue(async () => (await api.getTicket(ticket.id)).door === 'two-way', 'the poll recorded door:two-way');
+  await untilIdle();
+  expect((await api.getTicket(ticket.id)).state).toBe('awaiting-merge');
+  expect(github.calls.some((c) => c.method === 'mergePullRequest')).toBe(false);
+});
+
+it('decides a merge deferred in Reviewing by conflicting door observations on the first poll after restart', async () => {
+  github.addIssue('acme', 'widgets', { number: 1, title: 'Ticket 1', body: 'Add finished.txt.', labels: ['door:one-way'] });
+  agent.script('run', (req) => {
+    commitFile(req.cwd, 'finished.txt', 'done\n', 'Finish the Ticket');
+    return done();
+  });
+  agent.script('review', () => {
+    github.setLabels('acme', 'widgets', 1, ['door:two-way']); // loosened, not polled yet
+    return approve();
+  });
+  const repo = await api.addTargetRepo({ owner: 'acme', name: 'widgets' });
+  const ticket = await api.registerTicket({ repoId: repo.id, issueNumber: 1, tier, door: 'one-way' });
+  await untilTrue(async () => (await api.getTicket(ticket.id)).reviews.some((r) => r.verdict === 'approve'), 'the Review approved');
+  await untilIdle();
+  expect((await api.getTicket(ticket.id)).state).toBe('reviewing'); // the fresh read disagreed with the stored door
+  await stop();
+
+  await start(); // its first poll sees the issue
+  expect(await settledState(ticket.id)).toBe('merged');
+  expect((await api.getTicket(ticket.id)).reviews).toHaveLength(1); // decided by the poll, not a new Review
+});

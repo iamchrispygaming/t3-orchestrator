@@ -183,6 +183,9 @@ const migrations: string[] = [
   `ALTER TABLE tickets ADD COLUMN auto_merged INTEGER;
    ALTER TABLE tickets ADD COLUMN handed_back_at TEXT;
    ALTER TABLE tickets ADD COLUMN handback_run_ended_at TEXT;`,
+  // An approved merge waiting on the door (#122): the PR and head the Agent and the
+  // reviewer both called Two-way, so polling resumes the decision after a restart.
+  `ALTER TABLE tickets ADD COLUMN pending_merge TEXT;`,
 ];
 
 // Run outcomes that are not failures: the next Run's instructions skip past them
@@ -247,6 +250,9 @@ export type StoredTicket = Ticket & {
   // followed by a conflict (a clean rebase, or already up to date) and on Escalation.
   refreshes: number;
 };
+
+// An approved merge waiting on the door: the PR and head the Agent and reviewer called Two-way.
+export type PendingMerge = { prNumber: number; head: string };
 
 // One Run's or Review's usage, with its Cost when it could be priced.
 export type UsageRecord = { inputTokens: number; outputTokens: number; costUsd: number | null };
@@ -631,6 +637,15 @@ export class Store {
 
   recordAutoMerged(id: number, autoMerged: boolean): void {
     this.db.prepare("UPDATE tickets SET auto_merged = ? WHERE id = ? AND state = 'merged'").run(autoMerged ? 1 : 0, id);
+  }
+
+  setPendingMerge(id: number, pending: PendingMerge | null): void {
+    this.db.prepare('UPDATE tickets SET pending_merge = ? WHERE id = ?').run(pending && JSON.stringify(pending), id);
+  }
+
+  pendingMerges(): { ticketId: number; pending: PendingMerge }[] {
+    const rows = this.db.prepare('SELECT id, pending_merge FROM tickets WHERE pending_merge IS NOT NULL').all() as Row[];
+    return rows.map((row) => ({ ticketId: Number(row.id), pending: JSON.parse(String(row.pending_merge)) as PendingMerge }));
   }
 
   // Merged or Cancelled Tickets whose finish is at or before `cutoff` and whose Run logs are still kept.
