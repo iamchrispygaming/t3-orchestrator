@@ -72,6 +72,8 @@ const CI_POLL_MS = 5_000;
 const MERGE_RECHECK_MS = 30_000;
 // After an Orchestrator or GitHub error, the next try waits 1, 2, 4, 8, then 15 minutes.
 const RETRY_BACKOFF_MS = 60_000;
+// Reviews keep their own deadline; the Run time limit setting applies only to Runs.
+const REVIEW_TIME_LIMIT_MINUTES = 60;
 const RETRY_BACKOFF_CAP_MS = 15 * 60_000;
 const retryDelay = (attempts: number) => Math.min(RETRY_BACKOFF_MS * 2 ** (attempts - 1), RETRY_BACKOFF_CAP_MS);
 // Run outcomes that are themselves a Handback (Activity shows them through the Run).
@@ -2560,7 +2562,6 @@ export class Engine {
     const { id } = ticket;
     const { head, runDoor, runId, prNumber, tier } = context;
     const workspace = new RepoWorkspace(this.deps.dataFolder, repo.owner, repo.name);
-    const { runTimeLimitMinutes } = this.settings();
     // A Review after a Request changes Run is a fresh one: its first "changes needed"
     // gets a fix-up Run, as after any first Run.
     const afterFixUp = ticket.fixUp !== null && !ticket.fixUp.requested;
@@ -2596,7 +2597,7 @@ export class Engine {
             codeReviewSkill,
           ].join('\n\n');
           return this.runAgent(
-            'review', id, tier, folders, reviewOutcomeSchema, instructions, runTimeLimitMinutes, signal, { reviewBase: base },
+            'review', id, tier, folders, reviewOutcomeSchema, instructions, REVIEW_TIME_LIMIT_MINUTES, signal, { reviewBase: base },
           );
         });
       } catch (error) {

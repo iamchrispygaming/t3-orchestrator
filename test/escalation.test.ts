@@ -468,6 +468,33 @@ describe('Escalation', () => {
     ]);
   });
 
+  it('keeps the 60-minute Review deadline when the Run time limit is 10 minutes', async () => {
+    agent.script('run', succeeds());
+    agent.script('review', (req) => {
+      clock.advance(minutes(61));
+      return hang(req);
+    });
+    agent.script('review', () => {
+      clock.advance(minutes(11));
+      return approve();
+    });
+
+    const settled: Until = (t) => t.state === 'merged' || t.state === 'awaiting-merge';
+    const { api, ticket, seen } = await follow(haiku, settled, (api) => api.updateSettings({ runTimeLimitMinutes: 10 }));
+
+    expect(seen.at(-1)!.state).toBe('merged');
+    expect(agent.calls.map((c) => [c.mode, c.timeoutMs])).toEqual([
+      ['run', minutes(10)],
+      ['review', minutes(60)],
+      ['review', minutes(60)],
+    ]);
+    const detail = await api.getTicket(ticket.id);
+    expect(detail.reviews.map((r) => [r.verdict, r.findings])).toEqual([
+      ['unclear', 'Review ended timed-out'],
+      ['approve', expect.any(String)],
+    ]);
+  });
+
   it('lets a Run take up to the default 60 minutes', async () => {
     agent.script('run', (req) => {
       clock.advance(minutes(59));
