@@ -581,6 +581,10 @@ export class OctokitGitHub implements GitHub {
     return (await this.pull(owner, name, number)).title;
   }
 
+  async getPullRequestBody(owner: string, name: string, number: number): Promise<string> {
+    return (await this.pull(owner, name, number)).body ?? '';
+  }
+
   async reopenPullRequest(owner: string, name: string, number: number): Promise<void> {
     await this.rest('PATCH /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo: name, pull_number: number, state: 'open' });
   }

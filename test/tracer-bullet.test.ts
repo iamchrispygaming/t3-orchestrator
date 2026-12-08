@@ -181,6 +181,24 @@ describe('a hand-made Two-way Ticket on the fake Agent', () => {
     expect(review?.instructions).toContain(skill);
   });
 
+  // Runs put their Evidence in the PR body, and some Tickets' acceptance names it.
+  it('shows the Review the PR body as published on GitHub', async () => {
+    await runToMerged();
+
+    const review = agent.calls.find((call) => call.mode === 'review');
+    expect(review?.instructions).toContain(`${prBody}\n\nCloses #7`);
+  });
+
+  it('still reviews and merges when the PR body cannot be read', async () => {
+    github.failNext('getPullRequestBody');
+    const { states } = await runToMerged();
+
+    expect(states).toEqual(['ready', 'running', 'reviewing', 'merged']);
+    const review = agent.calls.find((call) => call.mode === 'review');
+    expect(review?.instructions).toContain('PR #');
+    expect(review?.instructions).toContain('body: not available.');
+  });
+
   it('goes Ready, Running, Reviewing, Merged over SSE, ending in one squash-merged PR that closes the issue', async () => {
     const { states, seenByAgent } = await runToMerged();
 

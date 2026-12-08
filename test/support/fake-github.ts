@@ -564,6 +564,11 @@ export class FakeGitHub implements GitHub {
     return this.pull(owner, name, number).title;
   }
 
+  async getPullRequestBody(owner: string, name: string, number: number): Promise<string> {
+    this.maybeFail('getPullRequestBody');
+    return this.pull(owner, name, number).body ?? '';
+  }
+
   async createPullRequest(owner: string, name: string, pr: NewPullRequest): Promise<{ number: number }> {
     this.record('createPullRequest', owner, name);
     this.maybeFail('createPullRequest');
