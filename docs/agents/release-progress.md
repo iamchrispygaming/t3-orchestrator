@@ -177,6 +177,8 @@ All other `later` items are nonblocking: #73, #78, #80, #86, #88, #99, #101, #10
 
 - 2026-12-08: Codex end-to-end smoke test run by the lead (Codex CLI 0.174.0, elevated sandbox set up 2026-10-26, marker version 5). Passed: with an empty `CODEX_HOME` startup reports the sandbox unavailable and Codex disconnected; with the normal one both Agents connect and the Codex quota reads `allowed` at 0.36; a `codex:gpt-6.2-sol/low` one-way Ticket ran on Codex ($0.16), committed only `hello.txt`, wrote to TEMP, was refused writing a sentinel outside the worktree and scratch (`Access ... is denied`, sentinel absent), and held at the merge Checkpoint. Both Claude Reviews returned `unclear`, so none was posted: the smoke ticket's acceptance asks for results in the PR body, and the Review never sees the PR body (see Deferred observations). Re-running `codex sandbox setup --elevated --current-user` on an already set-up machine fails with `orchestrator_helper_exit_nonzero`; harmless.
 
+- 2026-12-08: OS notification smoke test (Windows): `gh auth logout` at 23:04:15 UTC; the login check flagged it at 23:09:12 (Needs-you 1, "gh is logged out", linking to Settings) and the user saw the toast. After `gh auth login` the count was back to 0 at 23:14:22 with no second notification. Not confirmed by the user: the toast's click-through to Settings and the `(1)` tab title and favicon dot. With this, every manual smoke check has been run at least once.
+
 ## Deferred observations (not filed as issues)
 
 - #146 finding 4: Home can't show a Plan stuck in `publishing` after a failed approval as Your turn until #96 records the failure.
