@@ -81,15 +81,30 @@ All other `later` items are nonblocking: #73, #78, #80, #86, #88, #99, #101, #10
 | #66, #67 Legacy pre-#24 case-variant repos | Obsolete: no database or workspace from before #24 can exist (`npm start` arrived after it, and GitHub was never wired). Close. |
 | #101 Quota wake-up lost at the reset boundary | Fixed by PR #142 (round-4 blocker: "an account refresh can cancel the only wake-up"). Close when #142 merges. |
 
+## Later backlog push (user, 2026-12-08: "finish the issues")
+
+The user asked to finish all 37 open `later` issues. Same rules as **How work runs** above (Codex reviews, three cycles, no scope growth, full suite before every merge). The user delegated product calls to the lead (2026-12-08: "make the decision yourself"): decide from the Spec and decided behaviour, record the decision on the issue, and move on. As each issue starts, remove `later` and assign it. An issue already fixed or obsolete on `main`: close it with a comment naming the commit or reason.
+
+Order (top first; skip ahead only to keep the extra implementer on non-overlapping code):
+
+1. Bugs, ranked: #96, #122, #107, then #73, #78, #80, #86, #88, #99, #104, #105, #111, #120, #124, #125, #68, #70, #71, #75, #84, #94.
+2. Product decision: #74 (how Ladder edits affect active Tickets). Lead decides; record the decision on the issue and in `GLOSSARY.md` or an ADR if it adds a term or a rule.
+3. UI polish: #81, #89, #108.
+4. Dev launcher: #114, #115.
+5. Refactor and docs: #79, #110, #100.
+6. Test-suite hygiene: #65, #69, #76, #77, #91, #113, #121.
+
+Progress goes in the Log below, one line per landed issue, and in the Status table.
+
 ## Status
 
 | | |
 |---|---|
-| Remaining valid issues (sections 1–3, excl. Spec/Map) | 0. Open issues are all `later` (plus Spec #20 and Map #1, kept as records). |
+| Remaining valid issues (sections 1–3, excl. Spec/Map) | 0. Later backlog push started 2026-12-08: 37 `later` issues, see **Later backlog push**. |
 | Completed and approved this push | #140 (#142), #35 (#141), #39 (#144, one-way), #44 (#147), #102 (#149), #43 (#132, one-way), #64 + #90 (#151 → `21d61dd`), #92 (#152 → `7ef1b04`, one-way), #28 + #29 (#148 → `7dd92d8`), #31 (#150 → `82b39f7`), #47 (#146 → `270df9b`); closed as done/obsolete: #85, #95, #101, #66, #67 |
 | Being implemented | none. |
 | Awaiting Codex review | none. |
-| Waiting for the user | the manual smoke test (`docs/smoke-test-claude-code.md`) against a scratch repo with real GitHub, Claude Code and Codex. |
+| Waiting for the user | nothing. Every manual smoke check was run 2026-12-08 (see Log). |
 | Unresolved blockers | none. |
 | Tests on `main` | `270df9b`: typecheck, 501/501, build ✓ |
 | Definition of done | 1 `npm start` wires Octokit (`gh` token), Claude Code, Codex, OS notifier: wired, not booted live here. 2 every Spec story implemented (no deferrals needed). 3 the end-to-end loop is covered by fake-backed tests; not run live. 4 ✓ on `270df9b`. 5 no Critical/High open. 6 every merged change Codex-reviewed (#132, #146, #150, #152 needed a user-approved fourth cycle). 7 smoke-test doc present, user to run. |
