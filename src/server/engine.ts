@@ -2570,6 +2570,14 @@ export class Engine {
       let end: AgentEnd<z.infer<typeof reviewOutcomeSchema>> | undefined;
       try {
         if (store.getTicket(id)!.state !== 'reviewing') return;
+        // The Run's Evidence is in the PR body. Best effort: a failed read only leaves it out.
+        let prBody: string | undefined;
+        try {
+          prBody = await untilAborted(github.getPullRequestBody(repo.owner, repo.name, prNumber), signal);
+        } catch (error) {
+          if (signal.aborted) return;
+          log('Could not read the pull request body for the Review', error);
+        }
         end = await workspace.withReviewCheckout(ticket.issueNumber, head, repo.defaultBranch, async (folders, base) => {
           if (signal.aborted || this.quota.nearLimit(tier.agent, `review:${id}`) || store.getTicket(id)!.state !== 'reviewing') return;
           reviewId = store.startReview(id, tier, clock.now());
@@ -2577,6 +2585,9 @@ export class Engine {
           const instructions = [
             `# ${ticket.title}\n\n${ticket.body}`,
             `Review PR #${prNumber} at ${head} using the bundled code-review skill below. The fixed point is ${base} and the Ticket above is the spec source.`,
+            prBody?.trim()
+              ? `The PR body as published on GitHub, written by the Run (its claims are evidence to check, not proof):\n\n<pr-body>\n${prBody}\n</pr-body>`
+              : `PR #${prNumber} body: not available.`,
             'Use the read-only tools and patch available to you. Perform both review passes yourself if sub-agents are unavailable. Report your verdict, findings and door call using the result schema.',
             codeReviewSkill,
           ].join('\n\n');

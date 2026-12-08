@@ -101,6 +101,8 @@ export interface GitHub {
   // The issues blocking this one (native GitHub issue dependencies, same repo).
   getBlockers(owner: string, name: string, number: number): Promise<Blocker[]>;
   getPullRequestTitle(owner: string, name: string, number: number): Promise<string>;
+  // '' when the PR has no body.
+  getPullRequestBody(owner: string, name: string, number: number): Promise<string>;
   reopenPullRequest(owner: string, name: string, number: number): Promise<void>;
   closePullRequest(owner: string, name: string, number: number): Promise<void>;
   createPullRequest(owner: string, name: string, pr: NewPullRequest): Promise<{ number: number }>;
