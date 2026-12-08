@@ -53,7 +53,7 @@ import {
 } from './ladder.ts';
 import { Quota, type QuotaOwner, type TurnOutcome } from './quota.ts';
 import { prSkill } from './pr-skill.ts';
-import type { AmendmentConflict, Cancellation, LabelSwap, ReviewContext, Store, StoredPlan, StoredTicket } from './store.ts';
+import type { AmendmentConflict, Cancellation, LabelSwap, PendingMerge, ReviewContext, Store, StoredPlan, StoredTicket } from './store.ts';
 import { priced } from './usage.ts';
 import { BranchMoved, RepoWorkspace, type TicketFolders } from './workspace.ts';
 
@@ -291,6 +291,7 @@ export class Engine {
   private labelReadSequence = 0;
   private labelObservations = new Map<number, number>();
   // Approved merges waiting on the planned door or on conflicting door observations.
+  // Saved in the store too (see holdMerge), so they survive a restart.
   private pendingMerges = new Map<number, { prNumber: number; head: string; read: number }>();
   // Tickets the Orchestrator is merging itself right now (auto-merge).
   private autoMerging = new Set<number>();
@@ -610,7 +611,7 @@ export class Engine {
     try {
       const head = ticket.publishedHead;
       if (ticket.prNumber === null || !head) throw new Refused(`Ticket ${id} has no published pull request`);
-      this.pendingMerges.delete(id);
+      this.dropPendingMerge(id);
       store.transaction(() => store.updateTicket(id, {
         state: 'ready', fixUp: { head, findings: feedback, requested: true },
       }));
@@ -1072,7 +1073,7 @@ export class Engine {
       store.updateTicket(id, { cancellation: { from: before.state, reason } });
       this.emit(id);
     }
-    this.pendingMerges.delete(id);
+    this.dropPendingMerge(id);
     const active = this.activeWork.get(id);
     active?.controller.abort('cancelled');
     await Promise.allSettled([this.decidingMerge.get(id), active?.settled, this.handbackActions.get(id)]);
@@ -1158,7 +1159,7 @@ export class Engine {
     const existing = this.cancelledCleanup.get(ticket.id);
     if (existing) return existing;
     const active = this.activeWork.get(ticket.id);
-    this.pendingMerges.delete(ticket.id);
+    this.dropPendingMerge(ticket.id);
     this.labelObservations.delete(ticket.id);
     active?.controller.abort('cancelled');
     this.emit(ticket.id);
@@ -1418,6 +1419,18 @@ export class Engine {
     return this.recordLabels(current, labels, read);
   }
 
+  // A merge decision waiting on the door, saved so polling resumes it after a restart.
+  // `read` stays in memory: label reads are numbered afresh after a restart, so a
+  // restored decision has read 0 and the first poll that sees its issue counts.
+  private holdMerge(id: number, pending: PendingMerge, read: number): void {
+    this.pendingMerges.set(id, { ...pending, read });
+    this.deps.store.setPendingMerge(id, pending);
+  }
+
+  private dropPendingMerge(id: number): void {
+    if (this.pendingMerges.delete(id)) this.deps.store.setPendingMerge(id, null);
+  }
+
   // Auto-merges a Ticket every Agent called Two-way (its caller checked their door
   // calls) only when everything GitHub says allows it. All GitHub reads come first,
   // in this order: merge policy, PR CI (against its required checks), then the final
@@ -1483,7 +1496,7 @@ export class Engine {
       // A closed Ticket issue never merges. It goes to the Checkpoint; the next poll
       // tells a cancellation from an issue closed by the PR merging elsewhere.
       if (issue.state === 'closed') {
-        this.pendingMerges.delete(id);
+        this.dropPendingMerge(id);
         if (before.state !== 'awaiting-merge') this.awaitMerge(before, 'Awaiting merge');
         return;
       }
@@ -1495,7 +1508,7 @@ export class Engine {
       // With no door label, the planned door stands.
       const fresh = doorFromLabels(labels) ?? stored.door;
       if (stored.door === 'one-way' && (fresh === 'one-way' || latest > read)) {
-        this.pendingMerges.set(id, { prNumber, head, read });
+        this.holdMerge(id, { prNumber, head }, read);
         if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
         return;
       }
@@ -1503,7 +1516,7 @@ export class Engine {
         // A changed poll already reconciled newer labels during this read. Its
         // decision could not run while this one held the per-Ticket guard.
         if (latest > read) continue;
-        this.pendingMerges.set(id, { prNumber, head, read });
+        this.holdMerge(id, { prNumber, head }, read);
         return;
       }
       // Branch policy asking for a human is the user's call, even when the token
@@ -1535,7 +1548,7 @@ export class Engine {
         this.ciNotGreen(stored, ci, prNumber, head);
         return;
       }
-      this.pendingMerges.delete(id);
+      this.dropPendingMerge(id);
       if (!store.repoSettings(repo.id).autoMerge) {
         if (stored.state !== 'awaiting-merge') this.awaitMerge(stored, 'Awaiting merge');
         return;
@@ -1687,7 +1700,7 @@ export class Engine {
     store.updateTicket(id, { publishedHead: head, refreshes: 0 });
     this.emit(id);
     const pending = this.pendingMerges.get(id);
-    if (pending) this.pendingMerges.set(id, { ...pending, head });
+    if (pending) this.holdMerge(id, { prNumber: pending.prNumber, head }, pending.read);
     if (decide) {
       await this.decidingMerge.get(id);
       // On the new head: a GitHub error here is retried with backoff, not dropped.
@@ -1704,7 +1717,7 @@ export class Engine {
       this.handBack(id, REFRESHES_CONFLICTED);
       return;
     }
-    this.pendingMerges.delete(id);
+    this.dropPendingMerge(id);
     this.mergeRechecks.get(id)?.();
     this.mergeRechecks.delete(id);
     this.deps.store.transaction(() =>
@@ -1800,6 +1813,7 @@ export class Engine {
   start(initialQuota?: Extract<RunEvent, { type: 'rate-limit' }>): void {
     const { store, clock } = this.deps;
     store.recoverInterruptedRuns(clock.now());
+    for (const { ticketId, pending } of store.pendingMerges()) this.pendingMerges.set(ticketId, { ...pending, read: 0 });
     for (const ticket of store.listTickets()) {
       const repo = store.getTargetRepo(ticket.repoId);
       if (!repo || store.isTargetRepoRemoving(repo.id)) continue;
@@ -1822,6 +1836,8 @@ export class Engine {
     if (initialQuota) this.recordAccountQuota(initialQuota);
     this.quota.start();
     for (const ticket of store.reviewingTickets()) {
+      // Its Review approved; the merge waits on the door for the next poll, not a new Review.
+      if (this.pendingMerges.has(ticket.id)) continue;
       const context = ticket.reviewContext ?? this.legacyReviewContext(ticket);
       store.interruptOpenReviews(ticket.id, clock.now());
       if (context) {
@@ -2062,7 +2078,7 @@ export class Engine {
   private async merged(ticket: StoredTicket): Promise<void> {
     const { store, github, clock } = this.deps;
     if (terminal(store.getTicket(ticket.id)!.state)) return;
-    this.pendingMerges.delete(ticket.id);
+    this.dropPendingMerge(ticket.id);
     this.labelObservations.delete(ticket.id);
     store.finishTicket(ticket.id, 'merged', clock.now(), this.autoMerging.has(ticket.id));
     this.emit(ticket.id);
@@ -2212,7 +2228,7 @@ export class Engine {
   // can tell the Run's entry already shows it. Home dates it by when it happened.
   private handBack(id: number, reason: string, byRunEndedAt?: string): void {
     if (frozen(this.deps.store.getTicket(id)!)) return;
-    this.pendingMerges.delete(id);
+    this.dropPendingMerge(id);
     this.deps.store.transaction(() => this.deps.store.updateTicket(id, {
       state: 'handback', handbackReason: reason, handedBackAt: this.deps.clock.now(),
       handbackRunEndedAt: byRunEndedAt ?? null, fixUp: null, refreshes: 0,
@@ -2562,6 +2578,8 @@ export class Engine {
     const afterFixUp = ticket.fixUp !== null && !ticket.fixUp.requested;
     const signal = AbortSignal.any([this.stopping.signal, workSignal]);
 
+    // A new Review supersedes any earlier approval still waiting on the door.
+    this.dropPendingMerge(id);
     store.beginReview(id, context);
     this.emit(id);
     for (let broken = 0; broken < 2;) {
