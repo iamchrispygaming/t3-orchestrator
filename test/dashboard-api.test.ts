@@ -3,6 +3,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
+import { GITHUB_POLL_INTERVAL_MS } from '../src/server/poller.ts';
 import { createServer, type Server } from '../src/server/server.ts';
 import type { ModelTier, ServerEvent, TicketDetail } from '../src/shared/api.ts';
 import { createApiClient, type EventStream } from '../src/web/api.ts';
@@ -20,12 +21,14 @@ describe('the dashboard API', () => {
   let root: string;
   let github: FakeGitHub;
   let agent: FakeAgentRunner;
+  let clock: FakeClock;
   let servers: Server[];
 
   beforeEach(() => {
     servers = [];
     root = createTestFolder();
     github = new FakeGitHub();
+    clock = new FakeClock();
     github.addRepo('acme', 'widgets', createBareRemote(root));
     github.addIssue('acme', 'widgets', { number: 7, title: 'Add a greeting file', body: 'Write hello.txt.' });
     agent = new FakeAgentRunner();
@@ -40,7 +43,7 @@ describe('the dashboard API', () => {
       env: { T3O_DATA_DIR: join(root, 'data') },
       github,
       agentRunner: agent,
-      clock: new FakeClock(),
+      clock,
       notifier: new FakeNotifier(),
       log: () => {},
       ...extra,
@@ -264,8 +267,34 @@ describe('the dashboard API', () => {
     const ticket = await runToMerged(api);
     const [pr] = github.pulls('acme', 'widgets');
     github.renamePullRequest('acme', 'widgets', pr!.number, 'Introduce a Salutation');
+    const reads = github.calls.filter((c) => c.method === 'readRepo').length;
+    clock.advance(GITHUB_POLL_INTERVAL_MS);
+    await untilTrue(async () => github.calls.filter((c) => c.method === 'readRepo').length > reads, 'a poll read the repo');
 
+    await untilTrue(async () => (await matchingIds(request, '?q=salutation')).includes(ticket.id), 'found by the new title');
     expect(await matchingIds(request, '?q=salutation')).toEqual([ticket.id]);
+  });
+
+  it('searches without a GitHub request per Ticket, and GitHub failures never fail a search (#107)', async () => {
+    agent.script('run', (req) => {
+      commitFile(req.cwd, 'hello.txt', 'hello\n', 'Add hello.txt');
+      return done();
+    });
+    agent.script('review', () => approve());
+    const { api, request } = start();
+    const ticket = await runToMerged(api);
+
+    const before = github.calls.length;
+    expect(await matchingIds(request, '?q=greeting')).toEqual([ticket.id]); // Ticket title
+    expect(await matchingIds(request, '?q=fake+run')).toEqual([ticket.id]); // Agent output
+    expect(await matchingIds(request, '?q=nothing+matches')).toEqual([]);
+    expect(github.calls.slice(before)).toEqual([]);
+
+    for (const method of ['getPullRequestTitle', 'readRepo', 'detectChanges'] as const) github.failNext(method, 10);
+    clock.advance(GITHUB_POLL_INTERVAL_MS);
+    expect(await matchingIds(request, '?q=greeting')).toEqual([ticket.id]);
+    expect(await matchingIds(request, '?q=fake+run')).toEqual([ticket.id]);
+    expect(await matchingIds(request, '?q=nothing+matches')).toEqual([]);
   });
 
   it('says in the Run history why a Run failed', async () => {

@@ -57,6 +57,7 @@ export type RepoSnapshot = {
   }[];
   pullRequests: {
     number: number;
+    title: string;
     head: string; // its branch, so a PR is matched to its Ticket even before the Orchestrator records its number
     // The repository the head branch lives in (`headRepository`; null once a fork is
     // deleted). A fork can use the same branch name, so a match by branch checks it too.

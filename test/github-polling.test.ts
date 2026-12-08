@@ -395,6 +395,16 @@ describe('following GitHub by polling', () => {
     expect(github.pulls('acme', 'widgets').find((pr) => pr.number === number)!.comments).toHaveLength(1);
   });
 
+  it("finds a Taken-over Ticket by the title of the PR the user opened, right after the poll that links it (#107)", async () => {
+    const { first, location } = await takenOverPlanTicket();
+    const number = github.openPullRequestOnGitHub('acme', 'widgets', {
+      head: location.branch, base: 'main', title: 'Hand-made salutation', body: 'Finished it.',
+    });
+    await poll();
+    expect(await api.getTicket(first.id)).toMatchObject({ state: 'taken-over', prNumber: number });
+    expect((await api.listTickets({ q: 'salutation' })).map((t) => t.id)).toEqual([first.id]);
+  });
+
   it("keeps following a Taken-over Ticket's recorded open PR when another PR from its branch merges", async () => {
     const { first, location } = await takenOverPlanTicket();
     const recorded = github.openPullRequestOnGitHub('acme', 'widgets', {
