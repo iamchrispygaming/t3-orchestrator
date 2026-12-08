@@ -251,9 +251,14 @@ export const planSchema = z.object({
   // The handed-back Ticket a Re-plan amendment rewrites.
   replanTicketId: z.number().int().optional(),
   diff: planDiffSchema.optional(),
+  // Why the last approval attempt failed; cleared when one succeeds.
+  approvalError: z.string().optional(),
   messages: z.array(planMessageSchema),
 });
 export type Plan = z.infer<typeof planSchema>;
+
+// Discarding a Plan; a new Plan whose approval failed part way leaves these issues on GitHub.
+export const discardPlanResponseSchema = z.object({ discarded: z.literal(true), leftOnGitHub: z.array(issueRefSchema) });
 
 // What the user wants changed in an approved Plan.
 export const amendPlanRequestSchema = z.object({ text: z.string().min(1) });

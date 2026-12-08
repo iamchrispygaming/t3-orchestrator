@@ -183,6 +183,8 @@ const migrations: string[] = [
   `ALTER TABLE tickets ADD COLUMN auto_merged INTEGER;
    ALTER TABLE tickets ADD COLUMN handed_back_at TEXT;
    ALTER TABLE tickets ADD COLUMN handback_run_ended_at TEXT;`,
+  // Why a Plan's last approval attempt failed (#96); NULL once one succeeds.
+  `ALTER TABLE plans ADD COLUMN approval_error TEXT;`,
 ];
 
 // Run outcomes that are not failures: the next Run's instructions skip past them
@@ -270,6 +272,7 @@ export type StoredPlan = {
   conflicts: AmendmentConflict[];
   baseline?: PlanDraft;
   publicationStarted: boolean; // an approval attempt has written to GitHub
+  approvalError?: string; // why the last approval attempt failed
   labelSwaps: LabelSwap[];
 };
 
@@ -365,6 +368,12 @@ export class Store {
 
   // Only Target Repos the user has not removed (a removal under way still counts);
   // removed ones are history. Owner and repo names compare without case, as on GitHub.
+  // Also a removed Target Repo: issues a Plan left there still exist on GitHub.
+  getTargetRepoRecord(id: number): TargetRepo | undefined {
+    const row = this.db.prepare('SELECT * FROM target_repos WHERE id = ?').get(id) as Row | undefined;
+    return row && toTargetRepo(row);
+  }
+
   getTargetRepo(id: number): TargetRepo | undefined {
     const row = this.db
       .prepare('SELECT * FROM target_repos WHERE id = ? AND removed_at IS NULL')
@@ -901,6 +910,10 @@ export class Store {
     this.db.prepare('UPDATE plans SET label_swaps = ? WHERE id = ?').run(JSON.stringify(swaps), id);
   }
 
+  setPlanApprovalError(id: number, error: string | null): void {
+    this.db.prepare('UPDATE plans SET approval_error = ? WHERE id = ?').run(error, id);
+  }
+
   markPublicationStarted(id: number): void {
     this.db.prepare('UPDATE plans SET publication_started = 1 WHERE id = ?').run(id);
   }
@@ -1075,6 +1088,7 @@ function toPlan(row: Row): StoredPlan {
     conflicts: row.conflicts == null ? [] : (JSON.parse(String(row.conflicts)) as AmendmentConflict[]),
     ...(row.baseline == null ? {} : { baseline: JSON.parse(String(row.baseline)) as PlanDraft }),
     publicationStarted: Number(row.publication_started ?? 0) === 1,
+    ...(row.approval_error == null ? {} : { approvalError: String(row.approval_error) }),
     labelSwaps: row.label_swaps == null ? [] : (JSON.parse(String(row.label_swaps)) as LabelSwap[]),
     draft: row.draft == null ? null : (JSON.parse(String(row.draft)) as PlanDraft),
   };

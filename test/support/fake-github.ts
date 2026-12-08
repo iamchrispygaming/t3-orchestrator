@@ -442,6 +442,7 @@ export class FakeGitHub implements GitHub {
   }
 
   async createIssue({ owner, name }: Omit<IssueRef, 'number'>, issue: NewIssue): Promise<IssueRef> {
+    this.maybeFail('createIssue');
     const repo = this.repo(owner, name);
     while (repo.issues.has(repo.nextIssueNumber)) repo.nextIssueNumber++;
     const number = repo.nextIssueNumber++;

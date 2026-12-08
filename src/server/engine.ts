@@ -680,6 +680,11 @@ export class Engine {
       async function publish(index: number, part: string, issue: NewIssue): Promise<IssueRef> {
         const saved = published[index];
         if (saved) return saved;
+        // From here an issue may exist on GitHub before its number is saved (a lost answer).
+        if (!plan.publicationStarted) {
+          store.markPublicationStarted(id);
+          plan.publicationStarted = true;
+        }
         const marker = planMarker(plan, part);
         const created = await github.findIssueByMarker({ owner, name }, marker, plan.createdAt)
           ?? await github.createIssue({ owner, name }, { ...issue, body: `${issue.body}\n\n${marker}` });
@@ -922,6 +927,25 @@ export class Engine {
   // Tickets it held, so each takes its issue's text, Model Tier and door labels and its
   // native blockers (Ready or Waiting decided as at registration), and a Ticket whose
   // issue the amendment already closed is cancelled.
+  // A new Plan's issues on GitHub after a failed approval: the saved ones, plus the next
+  // one if its create answer was lost (approval publishes in order and stops at the first
+  // failure), found by its hidden marker and saved. Throws if GitHub can't be read.
+  async findPublishedIssues(planId: number): Promise<IssueRef[]> {
+    const { store, github } = this.deps;
+    const plan = store.getPlan(planId);
+    if (!plan?.draft || !plan.publicationStarted) return plan?.publishedIssues ?? [];
+    const next = plan.publishedIssues.length;
+    if (next > plan.draft.tickets.length) return plan.publishedIssues;
+    const repo = store.getTargetRepoRecord(plan.repoId);
+    if (!repo) return plan.publishedIssues;
+    const part = next === 0 ? 'spec' : `ticket=${encodeURIComponent(plan.draft.tickets[next - 1]!.key)}`;
+    const lost = await github.findIssueByMarker({ owner: repo.owner, name: repo.name }, planMarker(plan, part), plan.createdAt);
+    if (!lost) return plan.publishedIssues;
+    const published = [...plan.publishedIssues, lost];
+    store.savePublishedIssues(planId, published);
+    return published;
+  }
+
   async reconcileAmendment(planId: number): Promise<void> {
     const { store, github } = this.deps;
     const held = [...this.amendmentHolds()].filter(([, plan]) => plan === planId).map(([id]) => id);

@@ -537,9 +537,16 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
   async function discard() {
     const question = plan.amendsPlanId !== undefined && plan.status === 'publishing'
       ? 'Discard this amendment? Its approval is unfinished: whatever it already changed on GitHub stays, and the Tickets it held take their text, Model Tier and door from GitHub before they are released.'
-      : 'Discard this Plan draft and its chat? Nothing is on GitHub yet, so nothing there changes.';
+      : plan.status === 'publishing'
+        ? 'Discard this Plan? Its approval is unfinished: the issues it already created stay on GitHub, and nothing is queued.'
+        : 'Discard this Plan draft and its chat? Nothing is on GitHub yet, so nothing there changes.';
     if (!confirm(question)) return;
-    if ((await action.run(() => api.discardPlan(plan.id).then(() => true))) === true) onDiscarded();
+    const result = await action.run(() => api.discardPlan(plan.id));
+    if (!result) return;
+    if (result.leftOnGitHub.length > 0) {
+      alert(`Left on GitHub: ${result.leftOnGitHub.map((i) => `${i.owner}/${i.name}#${i.number}`).join(', ')}`);
+    }
+    onDiscarded();
   }
 
   async function amend() {
@@ -688,13 +695,15 @@ function Draft({ plan, repo, ladder, onDiscarded }: { plan: Plan; repo: string; 
             </button>
             <button
               className={button}
-              disabled={action.busy || (plan.status === 'publishing' && plan.amendsPlanId === undefined)}
+              disabled={action.busy}
               onClick={discard}
             >
               {plan.amendsPlanId === undefined ? 'Discard' : 'Discard amendment'}
             </button>
             {action.error ? (
               <span role="alert" className="text-sm text-red-300">{action.error}</span>
+            ) : plan.approvalError ? (
+              <span role="alert" className="text-sm text-red-300">Approval failed: {plan.approvalError}</span>
             ) : unsaved.size > 0 ? (
               <span className="ml-auto text-xs text-amber-300">Unsaved edits: approve once they are saved or undone</span>
             ) : (
