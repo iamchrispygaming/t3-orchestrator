@@ -9,8 +9,11 @@ import { assertDataPath, repoFolder } from './data-folder.ts';
 
 const run = promisify(execFile);
 
+// Check out the repo's bytes as they are. The Agent's git reads no system or global
+// config, so a checkout converted by the user's core.autocrlf (Git for Windows sets it
+// in system config) looked to the Agent like every text file had changed.
 async function git(cwd: string, ...args: string[]): Promise<string> {
-  const { stdout } = await run('git', args, {
+  const { stdout } = await run('git', ['-c', 'core.autocrlf=false', ...args], {
     cwd,
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
   });
