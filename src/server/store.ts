@@ -368,6 +368,12 @@ export class Store {
 
   // Only Target Repos the user has not removed (a removal under way still counts);
   // removed ones are history. Owner and repo names compare without case, as on GitHub.
+  // Also a removed Target Repo: issues a Plan left there still exist on GitHub.
+  getTargetRepoRecord(id: number): TargetRepo | undefined {
+    const row = this.db.prepare('SELECT * FROM target_repos WHERE id = ?').get(id) as Row | undefined;
+    return row && toTargetRepo(row);
+  }
+
   getTargetRepo(id: number): TargetRepo | undefined {
     const row = this.db
       .prepare('SELECT * FROM target_repos WHERE id = ? AND removed_at IS NULL')

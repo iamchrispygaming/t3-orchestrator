@@ -843,6 +843,31 @@ describe('the Planner interview', () => {
       await expect(api.getPlan(plan.id)).rejects.toThrow(/404/);
     });
 
+    it('counts an issue whose create answer was lost as published: the Plan stays publishing and discard reports it', async () => {
+      agent.script('plan', () => drafted(draft));
+      const api = start();
+      const { plan, events } = await draftedPlan(api);
+      await events.close();
+
+      github.loseCreateIssueResponse(); // the Spec is created, its answer lost
+      await expect(api.approvePlan(plan.id)).rejects.toThrow(/timed out/);
+      expect(github.issueCount('acme', 'widgets')).toBe(1);
+      expect((await api.getPlan(plan.id)).status).toBe('publishing');
+      expect((await api.discardPlan(plan.id)).leftOnGitHub.map((i) => i.number)).toEqual([1000]);
+    });
+
+    it('reports a Ticket issue whose create answer was lost when discarding', async () => {
+      agent.script('plan', () => drafted(draft));
+      const api = start();
+      const { plan, events } = await draftedPlan(api);
+      await events.close();
+
+      github.loseCreateIssueResponse({ skip: 1 }); // the first Ticket's answer is lost
+      await expect(api.approvePlan(plan.id)).rejects.toThrow(/timed out/);
+      expect(github.issueCount('acme', 'widgets')).toBe(2);
+      expect((await api.discardPlan(plan.id)).leftOnGitHub.map((i) => i.number)).toEqual([1000, 1001]);
+    });
+
     it('clears the failure note once a retried approval succeeds', async () => {
       agent.script('plan', () => drafted(draft));
       const api = start();

@@ -55,6 +55,8 @@ export type PlannerDeps = {
   amendmentReleased: () => void;
   // Before an unfinished amendment is discarded: its held Tickets take their state from GitHub.
   reconcileAmendment: (planId: number) => Promise<void>;
+  // A new Plan's issues on GitHub, including one whose create answer was lost.
+  findPublishedIssues: (planId: number) => Promise<IssueRef[]>;
   agentRunner: AgentRunner;
   clock: Clock;
   dataFolder: string;
@@ -310,7 +312,7 @@ export class Planner {
             store.updatePlan(id, { status: 'drafted' });
             this.deps.amendmentReleased();
           }
-        } else if (current.publishedIssues.length === 0) {
+        } else if (await this.nothingPublished(id)) {
           store.updatePlan(id, { status: 'drafted' });
         }
         this.emit(id);
@@ -318,6 +320,16 @@ export class Planner {
       throw error;
     } finally {
       this.approvals.delete(id);
+    }
+  }
+
+  // True only when GitHub is known to hold none of the Plan's issues: none saved, and no
+  // create whose answer was lost. If GitHub can't be checked, the Plan stays publishing.
+  private async nothingPublished(id: number): Promise<boolean> {
+    try {
+      return (await this.deps.findPublishedIssues(id)).length === 0;
+    } catch {
+      return false;
     }
   }
 
@@ -367,6 +379,19 @@ export class Planner {
     const unfinished = plan.amendsPlanId !== undefined && plan.status === 'publishing';
     if (unfinished && (this.approvals.has(id) || this.discarding.has(id))) throw new PlanBusy(`Plan ${id} is being approved or discarded`);
     if (!unfinished && !partlyPublished) this.requireEditable(plan);
+    let leftOnGitHub: IssueRef[] = [];
+    if (partlyPublished) {
+      // The report must be complete, so an issue whose create answer was lost is found
+      // first; if GitHub can't be read the discard is refused and can be tried again.
+      this.discarding.add(id);
+      try {
+        leftOnGitHub = await this.deps.findPublishedIssues(id);
+      } catch (error) {
+        throw new PlanBusy(`Couldn't check GitHub for this Plan's issues, so nothing was discarded: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        this.discarding.delete(id);
+      }
+    }
     if (unfinished) {
       this.discarding.add(id);
       try {
@@ -383,7 +408,7 @@ export class Planner {
     // A removed Target Repo's workspace is already gone.
     const repo = store.getTargetRepo(plan.repoId);
     if (repo) await this.workspace(repo).removePlannerCheckout(id);
-    return { leftOnGitHub: partlyPublished ? plan.publishedIssues : [] };
+    return { leftOnGitHub };
   }
 
   // After a restart: redo every turn the last server stop cut short.
